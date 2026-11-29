@@ -4579,6 +4579,856 @@ function drawAmine(ctx,t,P,W,H){
   lab(P.steamLabel, 785*s, 448*s - 16*ts, {size:13, color:"#b91c1c", align:"right"});
 }
 
+/* ===================== gas dehydration: glycol, compression, adsorption ===================== */
+const DEHY_CARRIERS = [["CH4","Natural gas (CH₄)"],["H2","Hydrogen (H₂)"],["CO2","CO₂"]];
+// shaded ball molecules: H2O | CH4 | H2 | CO2 (r = scale in px)
+function dehyMol(ctx, kind, x, y, r, ang, al=1){
+  if (al <= 0.01) return;
+  const c = Math.cos(ang), s = Math.sin(ang);
+  const at = (dx,dy,rr,col) => ballShade(ctx, x + (dx*c - dy*s)*r, y + (dx*s + dy*c)*r, rr*r, col, al);
+  if (kind === "H2O"){ at(-0.74,-0.62,0.58,"#f8fafc"); at(0.74,-0.62,0.58,"#f8fafc"); at(0,0.12,0.9,"#e0245e"); }
+  else if (kind === "CH4"){ at(-0.8,-0.75,0.55,"#f8fafc"); at(0.8,-0.75,0.55,"#f8fafc"); at(0,0,0.95,"#525a66");
+                            at(-0.78,0.82,0.55,"#f8fafc"); at(0.86,0.7,0.55,"#f8fafc"); }
+  else if (kind === "H2"){ at(-0.58,0,0.72,"#60a5fa"); at(0.58,0,0.72,"#60a5fa"); }
+  else { at(-1.05,0,0.72,"#ef4444"); at(1.05,0,0.72,"#ef4444"); at(0,0,0.8,"#3f4650"); }
+}
+// pipe with a grey wall; nDash > 0 adds moving dashes (nDash dash periods per loop, keep it an integer)
+function dehyPipe(ctx, pts, w, flow, t, nDash, on=1){
+  const path = () => { ctx.beginPath(); pts.forEach((p,i) => i ? ctx.lineTo(p[0],p[1]) : ctx.moveTo(p[0],p[1])); };
+  ctx.save(); ctx.lineJoin = "round"; ctx.lineCap = "round";
+  ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = w + 4; path(); ctx.stroke();
+  ctx.strokeStyle = mixColor(flow, "#ffffff", 0.75); ctx.lineWidth = w; path(); ctx.stroke();
+  if (nDash && on > 0.01){
+    const per = 26;
+    ctx.setLineDash([10, per-10]); ctx.lineDashOffset = -t*per*nDash;
+    ctx.globalAlpha = 0.55*on; ctx.strokeStyle = flow; ctx.lineWidth = w*0.38; ctx.lineCap = "butt"; path(); ctx.stroke();
+  }
+  ctx.restore();
+}
+function dehyValve(ctx, x, y, open, vert){
+  const a = 9, b = 8;
+  ctx.save(); ctx.translate(x, y); if (vert) ctx.rotate(Math.PI/2);
+  ctx.lineWidth = 2; ctx.strokeStyle = "#475569";
+  ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(0,-b-7); ctx.moveTo(-6,-b-7); ctx.lineTo(6,-b-7); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-a,-b); ctx.lineTo(a,b); ctx.lineTo(a,-b); ctx.lineTo(-a,b); ctx.closePath();
+  ctx.fillStyle = open ? "#ffffff" : "#1f2937"; ctx.strokeStyle = open ? "#16a34a" : "#1f2937";
+  ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+function dehyVessel(ctx, x0, y0, x1, y1, rad, fill, stroke, lw){
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x0, y0, x1-x0, y1-y0, rad); else ctx.rect(x0, y0, x1-x0, y1-y0);
+  if (fill){ ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke){ ctx.strokeStyle = stroke; ctx.lineWidth = lw || 3; ctx.stroke(); }
+}
+// polyline crossed at different speeds: {T, at(tau) -> [x, y, ang, dist] or null once past the end}
+function dehyWarp(pts, spd){
+  const seg = [];
+  let T = 0, D = 0;
+  for (let i=1;i<pts.length;i++){
+    const l = Math.hypot(pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1]), dt = l/(spd[i-1] || 1);
+    seg.push({a:pts[i-1], b:pts[i], l, dt, T0:T, D0:D}); T += dt; D += l;
+  }
+  return {T, L:D, at(tau){
+    if (tau < 0 || tau > T) return null;
+    for (const s of seg){
+      if (tau <= s.T0 + s.dt || s === seg[seg.length-1]){
+        const u = s.dt ? clamp((tau - s.T0)/s.dt, 0, 1) : 0;
+        return [lerp(s.a[0], s.b[0], u), lerp(s.a[1], s.b[1], u), Math.atan2(s.b[1]-s.a[1], s.b[0]-s.a[0]), s.D0 + u*s.l];
+      }
+    }
+    return null;
+  }};
+}
+function dehyLab(ctx, str, x, y, size, color, o={}){
+  text(ctx, str, x, y, {size, color, bold:o.bold, align:o.align || "center", italic:o.italic});
+}
+
+/* ---- 1. glycol (TEG) absorption: tray contactor + still / fired reboiler ---- */
+function drawGlycol(ctx,t,P,W,H){
+  const VW = 900, VH = 560;
+  fitLayout(ctx, W, H, VW, VH, VW, VH);
+  const kM = P.molSize/100, kX = P.textSize/100, L = Math.max(1, Math.round(P.speed));
+  const lean = P.leanColor, rich = P.richColor, col = "#475569", r0 = 7.6*kM, gas = P.carrier;
+  const C = {x0:150, x1:250, y0:70, y1:470}, cx = 200;
+  const HX = {x0:375, x1:485, y0:255, y1:320};
+  const S = {x0:618, x1:682, y0:150, y1:392}, sx = 650;
+  const R = {x0:560, x1:830, y0:388, y1:468};
+  const NT = 6, trayY = k => 140 + k*56, feedY = 446;
+  const gapX = k => k%2 ? C.x1 - 12 : C.x0 + 12;                 // tray k's downcomer side
+  const feedP = [[-30,feedY],[C.x0,feedY]], dryP = [[175,C.y0],[175,32],[-30,32]];
+  const leanP = [[800,R.y1],[800,528],[460,528],[460,HX.y1],[400,HX.y0],[400,100],[C.x1,100]];
+  const richP = [[cx,C.y1],[cx,506],[400,506],[400,HX.y1],[460,HX.y0],[460,196],[S.x0,196]];
+  const vapP = [[sx,S.y0],[sx,40],[930,40]];
+  dehyPipe(ctx, feedP, 14, "#64748b", t, 0);
+  dehyPipe(ctx, dryP, 14, "#16a34a", t, 0);
+  dehyPipe(ctx, vapP, 12, "#0ea5e9", t, 0);
+  dehyPipe(ctx, richP, 10, rich, t, 8*L);
+  dehyPipe(ctx, leanP, 10, lean, t, 8*L);
+
+  // contactor with sieve trays
+  dehyVessel(ctx, C.x0, C.y0, C.x1, C.y1, 30, "#f8fafc", null);
+  ctx.save(); dehyVessel(ctx, C.x0+2, C.y0+2, C.x1-2, C.y1-2, 28); ctx.clip();
+  ctx.fillStyle = rgbaHex(rich, 0.75); ctx.fillRect(C.x0, 458, C.x1-C.x0, 20);
+  for (let k=0;k<NT;k++){
+    const y = trayY(k), tx0 = k%2 ? C.x0 : C.x0 + 24, tx1 = k%2 ? C.x1 - 24 : C.x1;
+    const lc = mixColor(lean, rich, k/(NT-1));
+    ctx.save(); ctx.globalAlpha = 0.8; ctx.fillStyle = lc; ctx.beginPath(); ctx.moveTo(tx0, y);
+    for (let x=tx0; x<=tx1; x+=4) ctx.lineTo(x, y - 7 - 1.6*Math.sin(TAU*(x/38 - t*2*L)));
+    ctx.lineTo(tx1, y); ctx.closePath(); ctx.fill(); ctx.restore();
+    ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(tx0, y); ctx.lineTo(tx1, y); ctx.stroke();
+    const wx = k%2 ? tx1 : tx0;                                    // downcomer baffle
+    ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(wx, y - 9); ctx.lineTo(wx, y + 34); ctx.stroke();
+    for (let b=0;b<6;b++){                                         // gas bubbling through the liquid
+      const u = (rnd(k*31 + b) + t*5*L) % 1, bx = tx0 + 8 + (b + 0.5)*(tx1 - tx0 - 16)/6 + 3*Math.sin(b*2.7 + k);
+      ctx.save(); ctx.globalAlpha = 0.9*(1 - u); ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.arc(bx, y - 1 - u*11, 2.1, 0, TAU); ctx.stroke(); ctx.restore();
+    }
+    const yNext = k < NT-1 ? trayY(k+1) - 7 : 458;                // liquid down the downcomer
+    for (let i=0;i<3;i++){
+      const u = (i/3 + rnd(k*7 + 1) + t*3*L) % 1;
+      ctx.save(); ctx.globalAlpha = 0.85; ctx.fillStyle = mixColor(lean, rich, (k + u)/(NT-1) > 1 ? 1 : (k + u)/(NT-1));
+      ctx.beginPath(); ctx.ellipse(gapX(k), y + 2 + u*(yNext - y - 2), 2.6, 3.8, 0, 0, TAU); ctx.fill(); ctx.restore();
+    }
+  }
+  for (let i=0;i<3;i++){                                           // lean TEG pouring onto the top tray
+    const u = (i/3 + t*3*L) % 1;
+    ctx.save(); ctx.globalAlpha = 0.85; ctx.fillStyle = lean;
+    ctx.beginPath(); ctx.ellipse(C.x1 - 22, 104 + u*(trayY(0) - 112), 2.6, 3.8, 0, 0, TAU); ctx.fill(); ctx.restore();
+  }
+  ctx.restore();
+  dehyVessel(ctx, C.x0, C.y0, C.x1, C.y1, 30, null, col, 3);
+
+  // fired reboiler with the still column on top
+  dehyVessel(ctx, R.x0, R.y0, R.x1, R.y1, 40, "#ffffff", null);
+  ctx.save(); dehyVessel(ctx, R.x0+2, R.y0+2, R.x1-2, R.y1-2, 38); ctx.clip();
+  ctx.fillStyle = rgbaHex(lean, 0.55); ctx.beginPath(); ctx.moveTo(R.x0, R.y1);
+  for (let x=R.x0; x<=R.x1; x+=5) ctx.lineTo(x, 404 + 2*Math.sin(TAU*(x/50 + t*2*L)));
+  ctx.lineTo(R.x1, R.y1); ctx.closePath(); ctx.fill();
+  const glow = 0.5 + 0.5*Math.sin(TAU*t*4*L);
+  ctx.lineCap = "round"; ctx.strokeStyle = "#57534e"; ctx.lineWidth = 14;               // U fire tube
+  ctx.beginPath(); ctx.moveTo(R.x0 - 10, 418); ctx.lineTo(770, 418); ctx.arc(770, 434, 16, -Math.PI/2, Math.PI/2); ctx.lineTo(R.x0 - 10, 450); ctx.stroke();
+  ctx.strokeStyle = mixColor("#f97316", "#fbbf24", glow); ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(R.x0 - 10, 418); ctx.lineTo(770, 418); ctx.arc(770, 434, 16, -Math.PI/2, Math.PI/2); ctx.lineTo(R.x0 - 10, 450); ctx.stroke();
+  for (let i=0;i<9;i++){                                           // boiling
+    const u = (rnd(900 + i) + t*3*L) % 1, bx = R.x0 + 30 + rnd(910 + i)*(R.x1 - R.x0 - 70);
+    ctx.save(); ctx.globalAlpha = 0.8*smooth(u/0.15)*smooth((1-u)/0.15); ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(bx, 462 - u*56, 3.2, 0, TAU); ctx.stroke(); ctx.restore();
+  }
+  ctx.restore();
+  dehyVessel(ctx, R.x0, R.y0, R.x1, R.y1, 40, null, col, 3);
+  dehyVessel(ctx, R.x0 - 40, 404, R.x0 - 18, 464, 4, "#94a3b8", col, 2);                 // burner
+  for (const [fw, fc] of [[1, "#f97316"], [0.62, "#fbbf24"]]){       // flame blowing into the fire tube
+    const fl = 0.8 + 0.2*Math.sin(TAU*t*6*L), tip = R.x0 - 16 + 70*fl*fw;
+    ctx.save(); ctx.globalAlpha = 0.95; ctx.fillStyle = fc; ctx.beginPath();
+    ctx.moveTo(R.x0 - 18, 418 - 6*fw); ctx.quadraticCurveTo(tip - 20*fw, 418 - 7*fw + 1.5*Math.sin(TAU*t*8*L), tip, 418);
+    ctx.quadraticCurveTo(tip - 20*fw, 418 + 7*fw, R.x0 - 18, 418 + 6*fw); ctx.closePath(); ctx.fill(); ctx.restore();
+  }
+  dehyVessel(ctx, S.x0, S.y0, S.x1, S.y1, 14, "#f8fafc", null);
+  ctx.save(); ctx.beginPath(); ctx.rect(S.x0 + 4, 215, S.x1 - S.x0 - 8, 150); ctx.clip();
+  ctx.strokeStyle = mixColor(col, "#ffffff", 0.75); ctx.lineWidth = 1.2;
+  for (let k=-15;k<20;k++){ const x = S.x0 + k*12;
+    ctx.beginPath(); ctx.moveTo(x, 215); ctx.lineTo(x + 150, 365); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + 150, 215); ctx.lineTo(x, 365); ctx.stroke(); }
+  ctx.restore();
+  ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.beginPath();
+  ctx.moveTo(S.x0, R.y0 + 4); ctx.lineTo(S.x0, S.y0 + 14); ctx.arcTo(S.x0, S.y0, S.x0 + 14, S.y0, 14); ctx.lineTo(S.x1 - 14, S.y0);
+  ctx.arcTo(S.x1, S.y0, S.x1, S.y0 + 14, 14); ctx.lineTo(S.x1, R.y0 + 4); ctx.stroke();
+
+  // lean/rich heat exchanger and pump
+  dehyVessel(ctx, HX.x0, HX.y0, HX.x1, HX.y1, 10, "#ffffff", col, 3);
+  ctx.strokeStyle = mixColor(lean, rich, 0.5); ctx.lineWidth = 2.5; ctx.beginPath();
+  for (let k=0;k<=10;k++){ const x = HX.x0 + 12 + k*(HX.x1 - HX.x0 - 24)/10, y = (HX.y0 + HX.y1)/2 + (k%2 ? -14 : 14); k ? ctx.lineTo(x,y) : ctx.moveTo(x,y); }
+  ctx.stroke();
+  const pmx = 640, pmy = 528;
+  ctx.fillStyle = "#ffffff"; ctx.strokeStyle = col; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(pmx, pmy, 13, 0, TAU); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(pmx - 7, pmy); ctx.lineTo(pmx + 5, pmy - 7); ctx.lineTo(pmx + 5, pmy + 7); ctx.closePath(); ctx.fill();
+
+  // molecules
+  const trayXs = q => Array.from({length:NT}, (_,k) => C.x0 + 18 + rnd(q + k*3)*(C.x1 - C.x0 - 36));
+  const fade = u => smooth(u/0.03)*smooth((1-u)/0.03);
+  for (let i=0;i<P.nGas;i++){                                      // carrier: straight through, up and out
+    const q = 50 + i*13, u = (i/P.nGas + rnd(q)*0.6/P.nGas + t*2*L) % 1, xs = trayXs(q);
+    const pts = [[-30, feedY + (rnd(q+1) - 0.5)*6], [C.x0 + 10, feedY], [xs[NT-1], 434]];
+    for (let k=NT-1;k>=0;k--) pts.push([xs[k], trayY(k) - 16]);
+    pts.push([175, C.y0 + 16], [175, 32], [-30, 32]);
+    const [x, y] = polyAt(pts, u);
+    dehyMol(ctx, gas, x, y, r0, rnd(q+5)*TAU + TAU*t*(i%2 ? 2 : -2), fade(u));
+  }
+  for (let i=0;i<P.nWater;i++){                                    // H2O: absorbed on a tray, carried to the still, boiled off
+    const q = 900 + i*17, u = (i/P.nWater + rnd(q)*0.5/P.nWater + t*L) % 1, xs = trayXs(q);
+    const kc = NT - 1 - Math.floor(rnd(q+7)*3);
+    const pts = [[-30, feedY + (rnd(q+1) - 0.5)*6], [C.x0 + 10, feedY], [xs[NT-1], 434]];
+    for (let k=NT-1;k>=kc;k--) pts.push([xs[k], trayY(k) - 16]);
+    pts.push([xs[kc], trayY(kc) - 4]);
+    const iCap = pts.length - 1;
+    for (let k=kc;k<NT;k++) pts.push([gapX(k), trayY(k) - 4], [gapX(k), k < NT-1 ? trayY(k+1) - 4 : 462]);
+    pts.push([cx, 462], ...richP);
+    const xs2 = S.x0 + 14 + rnd(q+8)*(S.x1 - S.x0 - 28), xs3 = S.x0 + 14 + rnd(q+9)*(S.x1 - S.x0 - 28);
+    pts.push([xs2, 212], [xs2, 330]);
+    const iRel = pts.length - 1;
+    pts.push([xs3, 230], [sx, S.y0 + 10], ...vapP.slice(1), [960, 40]);
+    const d = u*plen(pts), [x, y, ang] = pointDir(pts, d);
+    const bound = d > plen(pts.slice(0, iCap + 1)) && d < plen(pts.slice(0, iRel + 1));
+    const al = fade(u);
+    if (bound){
+      ctx.save(); ctx.globalAlpha = 0.5*al; ctx.fillStyle = rich; ctx.beginPath(); ctx.arc(x, y, 1.55*r0, 0, TAU); ctx.fill(); ctx.restore();
+      dehyMol(ctx, "H2O", x, y, r0*0.72, 0, al);
+    } else dehyMol(ctx, "H2O", x, y, r0, rnd(q+3)*TAU + TAU*t*2, al);
+  }
+
+  // labels
+  const ts = kX;
+  dehyLab(ctx, P.wetLabel, 18, 424, 18*ts, "#0369a1", {bold:true, align:"left"});
+  dehyLab(ctx, P.dryLabel, 18, 14, 18*ts, "#15803d", {bold:true, align:"left"});
+  dehyLab(ctx, P.vapLabel, 885, 20, 16*ts, "#0369a1", {bold:true, align:"right"});
+  dehyLab(ctx, P.conLabel, C.x0 - 12, 260, 16*ts, "#1e293b", {bold:true, align:"right"});
+  dehyLab(ctx, P.leanLabel, 325, 84, 14*ts, shade(lean, -70));
+  dehyLab(ctx, P.richLabel, 300, 524, 14*ts, shade(rich, -20));
+  dehyLab(ctx, P.hxLabel, HX.x0 - 8, 287, 13*ts, "#334155", {align:"right"});
+  dehyLab(ctx, P.stillLabel, S.x1 + 10, 250, 15*ts, "#1e293b", {bold:true, align:"left"});
+  dehyLab(ctx, P.rebLabel, 695, 488, 14*ts, "#b91c1c");
+  if (P.title) dehyLab(ctx, P.title, 520, 16, 20*ts, "#0f172a", {bold:true});
+  ctx.restore();
+}
+
+/* ---- 2. compression + cooling: water condenses and is knocked out ---- */
+function drawCompress(ctx,t,P,W,H){
+  const VW = 960, VH = 460;
+  fitLayout(ctx, W, H, VW, VH, VW, VH);
+  const kM = P.molSize/100, kX = P.textSize/100, L = Math.max(1, Math.round(P.speed));
+  const col = "#475569", r0 = 7.6*kM, py = 230, gas = P.carrier;
+  const D = {x0:610, x1:710, y0:70, y1:392}, dx = 660, pool = 342;
+  const serp = [[330,160],[535,160],[535,212],[350,212],[350,264],[555,264]];
+  dehyPipe(ctx, [[-30,py],[130,py]], 30, "#64748b", t, 0);
+  dehyPipe(ctx, [[240,py],[290,py],[290,160],[330,160]], 18, "#ef4444", t, 0);
+  dehyPipe(ctx, [[555,264],[D.x0,264]], 16, "#3b82f6", t, 0);
+  dehyPipe(ctx, [[dx,D.y0],[dx,36],[990,36]], 16, "#16a34a", t, 0);
+  dehyPipe(ctx, [[dx,D.y1],[dx,425],[990,425]], 10, "#2563eb", t, 6*L);
+  dehyValve(ctx, 780, 425, true, false);
+
+  // compressor (trapezoid) with a spinning impeller, driven by a motor
+  ctx.fillStyle = "#e2e8f0"; ctx.strokeStyle = col; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(130,170); ctx.lineTo(240,202); ctx.lineTo(240,258); ctx.lineTo(130,290); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(180, 186); ctx.lineTo(180, 140); ctx.stroke();
+  dehyVessel(ctx, 152, 98, 208, 140, 6, "#cbd5e1", col, 2.5);
+  ctx.fillStyle = "#334155"; ctx.font = "600 20px 'Segoe UI', Arial"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText("M", 180, 120);
+  ctx.save(); ctx.translate(180, py); ctx.rotate(TAU*t*4*L);
+  ctx.strokeStyle = "#64748b"; ctx.lineWidth = 4; ctx.lineCap = "round";
+  for (let b=0;b<6;b++){ const a = b*TAU/6; ctx.beginPath(); ctx.moveTo(6*Math.cos(a), 6*Math.sin(a));
+    ctx.quadraticCurveTo(22*Math.cos(a + 0.2), 22*Math.sin(a + 0.2), 30*Math.cos(a + 0.7), 30*Math.sin(a + 0.7)); ctx.stroke(); }
+  ctx.fillStyle = "#475569"; ctx.beginPath(); ctx.arc(0, 0, 6, 0, TAU); ctx.fill();
+  ctx.restore();
+
+  // air cooler: finned box, serpentine tube hot -> cold, two fans blowing air up
+  dehyVessel(ctx, 320, 125, 565, 300, 8, "#f8fafc", col, 3);
+  ctx.strokeStyle = "#e2e8f0"; ctx.lineWidth = 1.5;
+  for (let x=330; x<558; x+=8){ ctx.beginPath(); ctx.moveTo(x, 130); ctx.lineTo(x, 295); ctx.stroke(); }
+  for (let c=0;c<8;c++){                                             // air chevrons, cold -> warm
+    for (let k=0;k<2;k++){
+      const u = (rnd(c*5 + k*31) + k/2 + t*2*L) % 1, y = 330 - u*250, x = 340 + c*29;
+      ctx.save(); ctx.globalAlpha = 0.6*smooth(u/0.1)*smooth((1-u)/0.15);
+      ctx.strokeStyle = mixColor("#38bdf8", "#f97316", smooth((330 - y)/220)); ctx.lineWidth = 2.2; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(x - 6, y + 5); ctx.lineTo(x, y); ctx.lineTo(x + 6, y + 5); ctx.stroke(); ctx.restore();
+    }
+  }
+  const sl = plen(serp);
+  ctx.save(); ctx.lineCap = "round"; ctx.lineJoin = "round";
+  ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 18; ctx.beginPath(); serp.forEach((p,i) => i ? ctx.lineTo(...p) : ctx.moveTo(...p)); ctx.stroke();
+  for (let i=0;i<120;i++){
+    const [xa, ya] = pointDir(serp, i/120*sl), [xb, yb] = pointDir(serp, (i+1)/120*sl);
+    ctx.strokeStyle = mixColor("#fca5a5", "#bfdbfe", smooth((i + 0.5)/120*1.25 - 0.1)); ctx.lineWidth = 14;
+    ctx.beginPath(); ctx.moveTo(xa, ya); ctx.lineTo(xb, yb); ctx.stroke();
+  }
+  ctx.restore();
+  ctx.fillStyle = "#e2e8f0"; ctx.strokeStyle = col; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(330, 300); ctx.lineTo(555, 300); ctx.lineTo(545, 326); ctx.lineTo(340, 326); ctx.closePath(); ctx.fill(); ctx.stroke();
+  for (const fx of [393, 497]){
+    ctx.fillStyle = "#cbd5e1"; ctx.fillRect(fx - 5, 336, 10, 26); ctx.strokeRect(fx - 5, 336, 10, 26);
+    ctx.save(); ctx.translate(fx, 333); ctx.strokeStyle = "#475569"; ctx.lineWidth = 5; ctx.lineCap = "round";
+    for (let b=0;b<4;b++){ const a = TAU*t*5*L + b*TAU/4 + (fx > 400 ? 0.4 : 0);
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(42*Math.cos(a), 9*Math.sin(a)); ctx.stroke(); }
+    ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.beginPath(); ctx.ellipse(0, 0, 46, 10, 0, 0, TAU); ctx.stroke(); ctx.restore();
+  }
+
+  // knock-out drum: mist pad on top, water pool at the bottom
+  dehyVessel(ctx, D.x0, D.y0, D.x1, D.y1, 46, "#f8fafc", null);
+  ctx.save(); dehyVessel(ctx, D.x0 + 2, D.y0 + 2, D.x1 - 2, D.y1 - 2, 44); ctx.clip();
+  ctx.fillStyle = "rgba(59,130,246,0.55)"; ctx.beginPath(); ctx.moveTo(D.x0, D.y1);
+  for (let x=D.x0; x<=D.x1; x+=4) ctx.lineTo(x, pool + 2*Math.sin(TAU*(x/40 - t*2*L)));
+  ctx.lineTo(D.x1, D.y1); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#e2e8f0"; ctx.fillRect(D.x0, 106, D.x1 - D.x0, 22);
+  ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1.2;
+  for (let x=D.x0 - 30; x<D.x1; x+=8){ ctx.beginPath(); ctx.moveTo(x, 128); ctx.lineTo(x + 22, 106); ctx.stroke(); }
+  ctx.restore();
+  dehyVessel(ctx, D.x0, D.y0, D.x1, D.y1, 46, null, col, 3);
+  for (let i=0;i<5;i++){                                           // water leaving through the drain
+    const u = (i/5 + t*3*L) % 1, [x, y] = polyAt([[dx, D.y1], [dx, 425], [990, 425]], u);
+    ctx.save(); ctx.globalAlpha = 0.9*smooth((1-u)/0.05); ballShade(ctx, x, y, 3.6, "#3b82f6"); ctx.restore();
+  }
+
+  // molecules: slow (dense) once compressed; H2O condenses in the cooler and drops into the drum
+  const node = (o, water, xl) => {
+    const P0 = [[-30, py + o*9, 1], [130, py + o*9, 0.85], [180, py + o*7, 0.62], [240, py + o*3, 0.45],
+                [290 + o*2, py + o*3, 0.45], [290 + o*2, 160 + o*2, 0.45]];
+    const ser = serp.map(([x, y]) => [x, y + o*2, 0.42]);
+    const pts = [...P0, ...ser.slice(1), [D.x0 + 4, 264 + o*2, 0.5]];
+    if (water) pts.push([xl, 286, 0.7], [xl, pool, 0.7]);
+    else pts.push([D.x0 + 22 + (o + 1)*28, 200, 0.55], [dx + o*18, 140, 0.55], [dx + o*4, 100, 0.55], [dx + o*3, D.y0 + 4, 0.6],
+                  [dx + o*3, 36 + o*3, 0.6], [990, 36 + o*3, 0.6]);
+    return pts;
+  };
+  const mk = pts => dehyWarp(pts.map(p => [p[0], p[1]]), pts.slice(1).map((p, i) => pts[i][2]));
+  const Tref = mk(node(0, false)).T;
+  const dHot0 = plen(node(0, false).slice(0, 4).map(p => [p[0], p[1]])), dSer0 = plen(node(0, false).slice(0, 6).map(p => [p[0], p[1]]));
+  const dDew = dSer0 + 0.55*sl;
+  const halo = (x, y, h) => { if (h <= 0.02) return;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, 2.3*r0); g.addColorStop(0, `rgba(239,68,68,${0.45*h})`); g.addColorStop(1, "rgba(239,68,68,0)");
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, 2.3*r0, 0, TAU); ctx.fill(); };
+  const hotOf = d => d < dHot0 ? 0 : d < dSer0 ? 1 : clamp(1 - (d - dSer0)/(0.6*sl), 0, 1);
+  for (let i=0;i<P.nGas;i++){
+    const q = 70 + i*13, o = rnd(q+1)*2 - 1, W1 = mk(node(o, false));
+    const u = (i/P.nGas + rnd(q)*0.7/P.nGas + t*L) % 1, s = W1.at(u*Tref);
+    if (!s) continue;
+    halo(s[0], s[1], hotOf(s[3]));
+    dehyMol(ctx, gas, s[0], s[1], r0, rnd(q+5)*TAU + TAU*t*(i%2 ? 3 : -3), smooth((W1.L - s[3])/20));
+  }
+  for (let i=0;i<P.nWater;i++){
+    const q = 600 + i*17, o = rnd(q+1)*2 - 1, slip = rnd(q+2) < P.slip/100;
+    const W1 = mk(node(o, !slip, D.x0 + 18 + rnd(q+3)*(D.x1 - D.x0 - 36)));
+    const u = (i/P.nWater + rnd(q)*0.7/P.nWater + t*L) % 1, s = W1.at(u*Tref);
+    if (!s) continue;
+    const [x, y, , d] = s, end = smooth((W1.L - d)/14);
+    halo(x, y, hotOf(d));
+    const st = slip ? 0 : smooth((d - dDew)/50);
+    if (st < 0.99) dehyMol(ctx, "H2O", x, y, r0, rnd(q+5)*TAU + TAU*t*2, (1 - st)*end);
+    if (st > 0.01){                                               // condensed droplet
+      const rr = lerp(2.5, 6.5, st)*kM;
+      ctx.save(); ctx.globalAlpha = st*end;
+      ctx.fillStyle = "#3b82f6"; ctx.beginPath(); ctx.moveTo(x, y - 1.9*rr);
+      ctx.quadraticCurveTo(x + 1.05*rr, y - 0.5*rr, x + rr, y + 0.15*rr); ctx.arc(x, y + 0.15*rr, rr, 0, Math.PI);
+      ctx.quadraticCurveTo(x - 1.05*rr, y - 0.5*rr, x, y - 1.9*rr); ctx.fill();
+      ctx.fillStyle = "rgba(255,255,255,0.75)"; ctx.beginPath(); ctx.arc(x - 0.35*rr, y - 0.1*rr, 0.28*rr, 0, TAU); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  const ts = kX;
+  dehyLab(ctx, P.wetLabel, 18, py - 32, 18*ts, "#0369a1", {bold:true, align:"left"});
+  dehyLab(ctx, P.compLabel, 180, 312, 16*ts, "#1e293b", {bold:true});
+  dehyLab(ctx, P.hotLabel, 266, 270, 14*ts, "#b91c1c", {bold:true});
+  dehyLab(ctx, P.coolLabel, 442, 76, 16*ts, "#1e293b", {bold:true});
+  dehyLab(ctx, P.coldLabel, 442, 384, 14*ts, "#1d4ed8");
+  dehyLab(ctx, P.sepLabel, D.x1 + 14, 190, 16*ts, "#1e293b", {bold:true, align:"left"});
+  dehyLab(ctx, P.dryLabel, 945, 16, 18*ts, "#15803d", {bold:true, align:"right"});
+  dehyLab(ctx, P.waterLabel, 945, 402, 16*ts, "#1d4ed8", {bold:true, align:"right"});
+  if (P.title) dehyLab(ctx, P.title, 420, 18, 20*ts, "#0f172a", {bold:true});
+  ctx.restore();
+}
+
+/* ---- 3. adsorption: twin silica-gel beds, one adsorbing while the other is heat-regenerated ---- */
+function drawAdsorb(ctx,t,P,W,H){
+  const VW = 960, VH = P.showBowl ? 600 : 410;
+  fitLayout(ctx, W, H, VW, VH, VW, VH);
+  const kM = P.molSize/100, kX = P.textSize/100, L = Math.max(1, Math.round(P.speed));
+  const col = "#475569", r0 = 7.6*kM, gas = P.carrier, fresh = P.freshColor, wet = P.wetColor;
+  const IY = 220, HL = 230, HR = 730, BX0 = 290, BX1 = 670, IX0 = 306, IX1 = 654, VX = 340;
+  const YC = [150, 290], HH = 40;
+  const loc = bi => (((t - bi*0.5) % 1) + 1) % 1;                   // < 0.5 adsorbing, >= 0.5 regenerating
+  const MTZ = 0.14;
+  const satAt = (tau, x) => tau < 0.5 ? smooth((-0.1 + 2*tau - x)/MTZ + 0.5) : smooth((0.9 - 2.1*(tau - 0.5) - x)/MTZ + 0.5);
+  const bx = x => IX0 + x*(IX1 - IX0);
+  const heatW = tau => smooth((tau - 0.5)/0.03)*smooth((1 - tau)/0.03);
+  const inPath = bi => [[-30, IY], [HL, IY], [HL, YC[bi]], [BX0, YC[bi]]];
+  const outPath = bi => [[BX1, YC[bi]], [HR, YC[bi]], [HR, IY], [990, IY]];
+  const ventPath = bi => bi ? [[VX, YC[1] + HH], [VX, 368], [-30, 368]] : [[VX, YC[0] - HH], [VX, 72], [-30, 72]];
+  const Lin = plen(inPath(0)), Lref = Lin + (BX1 - BX0) + plen(outPath(0)), vg = Lref*2*L;
+
+  // pipes and valves
+  dehyPipe(ctx, [[-30, IY], [HL, IY]], 16, "#0ea5e9", t, 12*L);
+  dehyPipe(ctx, [[HR, IY], [990, IY]], 16, "#16a34a", t, 12*L);
+  dehyPipe(ctx, [[HL, YC[0]], [HL, YC[1]]], 16, "#0ea5e9", t, 0);
+  dehyPipe(ctx, [[HR, YC[0]], [HR, YC[1]]], 16, "#16a34a", t, 0);
+  for (const bi of [0, 1]){
+    const ads = loc(bi) < 0.5;
+    dehyPipe(ctx, [[HL, YC[bi]], [BX0, YC[bi]]], 14, "#0ea5e9", t, 12*L, ads ? 1 : 0);
+    dehyPipe(ctx, [[BX1, YC[bi]], [HR, YC[bi]]], 14, "#16a34a", t, 12*L, ads ? 1 : 0);
+    dehyPipe(ctx, ventPath(bi), 10, "#e0245e", t, 12*L, ads ? 0 : 1);
+  }
+  for (const bi of [0, 1]){
+    const ads = loc(bi) < 0.5;
+    dehyValve(ctx, 260, YC[bi], ads, false); dehyValve(ctx, 700, YC[bi], ads, false);
+    dehyValve(ctx, VX, bi ? 350 : 90, !ads, true);
+  }
+
+  // beds
+  for (const bi of [0, 1]){
+    const tau = loc(bi), y0 = YC[bi] - HH, y1 = YC[bi] + HH, hw = heatW(tau);
+    ctx.save();
+    if (hw > 0.01){ ctx.shadowColor = `rgba(239,68,68,${0.9*hw})`; ctx.shadowBlur = 22; }
+    dehyVessel(ctx, BX0, y0, BX1, y1, HH, "#eef2f7", null);
+    ctx.restore();
+    ctx.save(); dehyVessel(ctx, BX0 + 5, y0 + 5, BX1 - 5, y1 - 5, HH - 5); ctx.clip();
+    for (let j=0;j<7;j++){
+      const yy = YC[bi] - 33 + j*11;
+      for (let k=0;k<30;k++){
+        const xx = IX0 - 6 + (j%2)*6.5 + k*13 + (rnd(bi*999 + j*40 + k) - 0.5)*2;
+        if (xx > IX1 + 8) break;
+        const s = satAt(tau, clamp((xx - IX0)/(IX1 - IX0), 0, 1)), c = mixColor(fresh, wet, s);
+        ctx.fillStyle = c; ctx.beginPath(); ctx.arc(xx, yy, 6, 0, TAU); ctx.fill();
+        ctx.strokeStyle = "rgba(30,41,59,0.25)"; ctx.lineWidth = 0.8; ctx.stroke();
+        ctx.fillStyle = "rgba(255,255,255,0.6)"; ctx.beginPath(); ctx.arc(xx - 2, yy - 2, 1.7, 0, TAU); ctx.fill();
+      }
+    }
+    if (hw > 0.01){                                                // heater rod
+      ctx.save(); ctx.globalAlpha = hw; ctx.strokeStyle = "#b91c1c"; ctx.lineWidth = 2.4; ctx.beginPath();
+      for (let k=0;k<=36;k++){ const x = IX0 + 6 + k*(IX1 - IX0 - 12)/36, y = YC[bi] + (k%2 ? -6 : 6); k ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
+      ctx.stroke(); ctx.restore();
+    }
+    ctx.restore();
+    dehyVessel(ctx, BX0, y0, BX1, y1, HH, null, hw > 0.01 ? mixColor(col, "#dc2626", hw) : col, 3);
+  }
+
+  // carrier gas through whichever bed is on line
+  const Lh = HL + 30;
+  for (let j=0;j<P.nGas;j++){
+    const q = 40 + j*11, u = (j/P.nGas + rnd(q)*0.7/P.nGas + t*2*L) % 1, d = u*Lref;
+    const th = t - (d - Lh)/vg, bi = (((th % 1) + 1) % 1) < 0.5 ? 0 : 1, o = (rnd(q+1) - 0.5)*8;
+    const mid = [0.2, 0.4, 0.6, 0.8].map((x, k) => [bx(x), YC[bi] + (rnd(q + 2 + k) - 0.5)*52]);
+    const pts = [...inPath(bi).map(p => [p[0], p[1] + o]), ...mid, ...outPath(bi).map(p => [p[0], p[1] + o]), [1020, IY + o]];
+    const [x, y] = pointDir(pts, u*plen(pts));
+    dehyMol(ctx, gas, x, y, r0, rnd(q+6)*TAU + TAU*t*(j%2 ? 3 : -3), smooth(u/0.02));
+  }
+  // H2O: carried in, adsorbed just behind the front, desorbed by the heat and vented
+  for (const bi of [0, 1]){
+    for (let i=0;i<P.nWater;i++){
+      const q = 300 + bi*500 + i*7, fr = (i + 0.5)/P.nWater, te = bi*0.5 + 0.4*fr;
+      const xs = clamp(-0.1 + 0.8*fr + rnd(q)*0.14 - 0.11, 0.03, 0.86), ys = YC[bi] + (rnd(q+1)*2 - 1)*28;
+      const tauD = 0.5 + (0.9 - xs)/2.1 - 0.4*fr;
+      const tB = Math.hypot(bx(xs) - BX0, ys - YC[bi])/vg;
+      const desP = [[bx(xs), ys], [VX + 8, ys], ...ventPath(bi)];
+      const Ld = plen(desP), tau0 = (((t - te) % 1) + 1) % 1;
+      for (const tau of [tau0 - 1, tau0, tau0 + 1]){
+        let x, y, al = 1;
+        if (tau < 0){ const d = Lin + tau*vg; if (d < 0) continue; [x, y] = pointDir(inPath(bi), d); }
+        else if (tau < tB){ const u = tau/tB; x = lerp(BX0, bx(xs), u); y = lerp(YC[bi], ys, u) + 6*Math.sin(u*Math.PI*3); }
+        else if (tau < tauD){ x = bx(xs) + 0.9*Math.sin(TAU*t*9 + q); y = ys + 0.9*Math.cos(TAU*t*7 + q); }
+        else { const d = (tau - tauD)*vg; if (d > Ld) continue; [x, y] = pointDir(desP, d); al = smooth((Ld - d)/30); }
+        dehyMol(ctx, "H2O", x, y, r0*0.95, rnd(q+4)*TAU + (tau >= tB && tau < tauD ? 0 : TAU*t*3), al);
+      }
+    }
+  }
+
+  // magnified silica-gel beads under the lower bed
+  if (P.showBowl){
+    const BCx = 480, BCy = 404, BR = 150, tau = loc(1), hw = heatW(tau);
+    ctx.save(); ctx.globalAlpha = 0.9; ctx.fillStyle = "#1e3a8a";
+    ctx.beginPath(); ctx.moveTo(470, YC[1] + HH + 2); ctx.lineTo(490, YC[1] + HH + 2); ctx.lineTo(522, BCy); ctx.lineTo(438, BCy); ctx.closePath(); ctx.fill();
+    ctx.restore();
+    ctx.save();
+    if (hw > 0.01){ ctx.shadowColor = `rgba(239,68,68,${0.9*hw})`; ctx.shadowBlur = 20; }
+    ctx.fillStyle = "#f1f5f9"; ctx.beginPath(); ctx.moveTo(BCx - BR, BCy); ctx.arc(BCx, BCy, BR, 0, Math.PI); ctx.closePath(); ctx.fill();
+    ctx.restore();
+    ctx.save(); ctx.beginPath(); ctx.moveTo(BCx - BR + 4, BCy); ctx.arc(BCx, BCy, BR - 4, 0, Math.PI); ctx.closePath(); ctx.clip();
+    const s = tau < 0.5 ? smooth(tau/0.47) : 1 - smooth((tau - 0.52)/0.38), beads = [];   // follows the water on the beads
+    for (let j=0;j<4;j++) for (let k=-4;k<=4;k++){
+      const x = BCx + k*50 + (j%2)*25, y = BCy + 26 + j*42;
+      if (Math.hypot(x - BCx, y - BCy) < BR - 14) beads.push([x, y]);
+    }
+    for (const [x, y] of beads){
+      const c = mixColor(fresh, wet, s), g = ctx.createRadialGradient(x - 8, y - 9, 2, x, y, 25);
+      g.addColorStop(0, "#ffffff"); g.addColorStop(0.35, mixColor(fresh, wet, s*0.6)); g.addColorStop(1, c);
+      ctx.fillStyle = g; ctx.globalAlpha = 0.92; ctx.beginPath(); ctx.arc(x, y, 23, 0, TAU); ctx.fill(); ctx.globalAlpha = 1;
+      ctx.strokeStyle = "rgba(30,41,59,0.3)"; ctx.lineWidth = 1; ctx.stroke();
+    }
+    const nb = Math.min(P.nWater, 14);
+    for (let i=0;i<nb;i++){
+      const q = 2000 + i*13, fr = (i + 0.5)/nb, [bxx, byy] = beads[(i*5) % beads.length];
+      const th = -Math.PI/2 + (rnd(q) - 0.5)*2.4, px = bxx + 28*Math.cos(th), pyy = byy + 28*Math.sin(th);
+      const ta = 0.5 + 0.45*fr, tdl = 1.02 + 0.38*fr - ta, tau0 = (((t - ta) % 1) + 1) % 1;
+      for (const tt of [tau0 - 1, tau0]){
+        let x, y, al = 1;
+        if (tt < -0.06) continue;
+        if (tt < 0){ const u = (tt + 0.06)/0.06; x = lerp(px + (rnd(q+1) - 0.5)*40, px, u); y = lerp(BCy - 20, pyy, u); al = smooth(u/0.3); }
+        else if (tt < tdl){ x = px + 0.8*Math.sin(TAU*t*9 + q); y = pyy; }
+        else if (tt < tdl + 0.08){ const u = (tt - tdl)/0.08; x = px + u*(rnd(q+2) - 0.5)*50; y = lerp(pyy, BCy - 30, u); al = 1 - smooth(u/0.9); }
+        else continue;
+        dehyMol(ctx, "H2O", x, y, r0*1.15, rnd(q+3)*TAU + (tt >= 0 && tt < tdl ? 0 : TAU*t*3), al);
+      }
+    }
+    ctx.restore();
+    ctx.strokeStyle = "#1e3a8a"; ctx.lineWidth = 7; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.arc(BCx, BCy, BR, 0, Math.PI); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(BCx - BR - 6, BCy); ctx.lineTo(BCx + BR + 6, BCy); ctx.stroke();
+    dehyLab(ctx, P.gelLabel, BCx + BR + 22, BCy + 70, 17*kX, "#1e3a8a", {bold:true, align:"left"});
+  }
+
+  // labels and status badges
+  const ts = kX;
+  dehyLab(ctx, P.humidLabel, 18, IY + 30, 20*ts, "#0369a1", {bold:true, align:"left"});
+  dehyLab(ctx, P.dryLabel, 945, IY + 30, 20*ts, "#15803d", {bold:true, align:"right"});
+  dehyLab(ctx, P.ventLabel, 18, 54, 14*ts, "#be123c", {align:"left"});
+  dehyLab(ctx, P.ventLabel, 18, 388, 14*ts, "#be123c", {align:"left"});
+  for (const bi of [0, 1]){
+    const ads = loc(bi) < 0.5, str = ads ? P.adsLabel : P.regLabel;
+    const fg = ads ? "#1d4ed8" : "#b91c1c", bg = ads ? "#dbeafe" : "#fee2e2", y = YC[bi] + (bi ? 26 : -26);
+    if (str && textVisible(str)){
+      ctx.font = `600 ${15*ts}px "Segoe UI", Arial, sans-serif`;
+      const w = ctx.measureText(str).width + 20*ts;
+      dehyVessel(ctx, 845 - w/2, y - 13*ts, 845 + w/2, y + 13*ts, 13*ts, bg, fg, 1.5);
+    }
+    dehyLab(ctx, str, 845, y, 15*ts, fg, {bold:true});
+  }
+  if (P.title) dehyLab(ctx, P.title, 520, 22, 20*ts, "#0f172a", {bold:true});
+  ctx.restore();
+}
+
+/* ===================== GO/CS vapour sieving: H2O vs alcohols ===================== */
+// ball-and-stick vapour molecules; carbons are united CH3/CH2/CH atoms, only the O–H hydrogens are drawn
+const VAP_RAD = {C:0.44, O:0.40, H:0.27};
+const VAP_COL = {C:"#3f4a5a", O:"#e23b3b", H:"#eef2f7"};
+// m = loops one crossing takes (bigger molecules diffuse more slowly)
+const VAP_SPECIES = [
+  {id:"H2O",  m:1, tint:"#0ea5e9"},
+  {id:"MeOH", m:2, tint:"#a855f7"},
+  {id:"EtOH", m:3, tint:"#f43f5e"},
+  {id:"IPA",  m:3, tint:"#eab308"},
+  {id:"BuOH", m:4, tint:"#64748b"},
+];
+const VAP_GEOM = (() => {
+  const z = k => [0.866*k, k % 2 ? -0.5 : 0];          // zig-zag backbone, 120° bond angles
+  const chain = nC => {                                 // nC carbons, then O, then the hydroxyl H
+    const at = [];
+    for (let k=0;k<nC;k++) at.push([...z(k), "C"]);
+    at.push([...z(nC), "O"]);
+    const d = nC % 2 ? [0.866, 0.5] : [0.866, -0.5];
+    at.push([at[nC][0] + 0.66*d[0], at[nC][1] + 0.66*d[1], "H"]);
+    const b = [];
+    for (let k=0;k<=nC;k++) b.push([k, k+1]);
+    return {at, b};
+  };
+  const g = {
+    H2O:  {at:[[0,0,"O"],[-0.53,0.42,"H"],[0.53,0.42,"H"]], b:[[0,1],[0,2]]},
+    MeOH: chain(1), EtOH: chain(2), BuOH: chain(4),
+    IPA:  {at:[[0,0,"C"],[-0.866,-0.5,"C"],[0.866,-0.5,"C"],[0,1,"O"],[0.57,1.33,"H"]], b:[[0,1],[0,2],[0,3],[3,4]]},
+  };
+  for (const k in g){                                   // centre on the centroid, record the extent
+    const a = g[k].at, cx = a.reduce((s,p) => s + p[0], 0)/a.length, cy = a.reduce((s,p) => s + p[1], 0)/a.length;
+    for (const p of a){ p[0] -= cx; p[1] -= cy; }
+    g[k].R = Math.max(...a.map(p => Math.hypot(p[0], p[1]) + VAP_RAD[p[2]]));
+  }
+  return g;
+})();
+function vapMol(ctx, id, x, y, r, ang, al=1, halo=null){
+  if (al <= 0.01) return;
+  const g = VAP_GEOM[id], c = Math.cos(ang), s = Math.sin(ang);
+  const Q = g.at.map(p => [x + r*(p[0]*c - p[1]*s), y + r*(p[0]*s + p[1]*c), p[2]]);
+  ctx.save();
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  if (halo){                                            // capsule-shaped tint following the skeleton
+    ctx.globalAlpha = al*0.28; ctx.strokeStyle = halo; ctx.lineWidth = r*1.75;
+    ctx.beginPath();
+    for (const [i,j] of g.b){ ctx.moveTo(Q[i][0], Q[i][1]); ctx.lineTo(Q[j][0], Q[j][1]); }
+    ctx.stroke();
+  }
+  ctx.globalAlpha = al; ctx.strokeStyle = "#7b8794"; ctx.lineWidth = Math.max(1.3, 0.22*r);
+  ctx.beginPath();
+  for (const [i,j] of g.b){ ctx.moveTo(Q[i][0], Q[i][1]); ctx.lineTo(Q[j][0], Q[j][1]); }
+  ctx.stroke();
+  ctx.restore();
+  for (const el of ["H", "C", "O"]) for (const p of Q) if (p[2] === el) ballShade(ctx, p[0], p[1], r*VAP_RAD[el], VAP_COL[el], al);
+}
+function drawGoVapour(ctx,t,P,W,H){
+  const kM = P.molSize/100, kX = P.textSize/100, s = Math.max(1, Math.round(P.speed));
+  const frac = x => x - Math.floor(x);
+  const SPN = VAP_SPECIES.length;
+  const names = [P.nmH2O, P.nmMeOH, P.nmEtOH, P.nmIPA, P.nmBuOH];
+  const diam = String(P.diams).split(/[,;]/).map(z => z.trim());
+  const nPass = [P.pH2O, P.pMeOH, P.pEtOH, P.pIPA, P.pBuOH].map(v => v|0);
+  const nRej  = [0, P.rMeOH, P.rEtOH, P.rIPA, P.rBuOH].map(v => v|0);
+  // MeOH/EtOH squeeze into the first gallery and back out; IPA and n-BuOH are turned back at the surface
+  const rejStyle = ["", "enter", "enter", "surface", "surface"];
+
+  /* ---- layout ---- */
+  const r0 = 9*kM, nL = P.layers, ft = 10, g = 58*P.interlayer/100;
+  const bl = Math.min(0.28*g, 16);
+  const mX0 = 70, MW = 600, mX1 = mX0 + MW;
+  const panX = mX1 + 52, panW = 290;
+  const VW = P.showPanel ? panX + panW : mX1 + 64;
+  const yT = P.title ? 34*kX : 0;
+  const zF0 = yT + 8, zF1 = zF0 + 170;
+  const yM = zF1 + bl + 14;
+  const rowY = r => yM + r*(ft+g);
+  const yLast = rowY(nL-1) + ft;
+  const yS = yLast + bl + 14, sH = 16;
+  const zP0 = yS + sH + 10, zP1 = zP0 + 76;
+  const VH = zP1 + 8;
+  fitLayout(ctx, W, H, VW, VH, VW, VH);
+
+  /* ---- flakes in brick order, chitosan on both faces ---- */
+  const slitW = 26, pitch = 150*P.flakeLen/100 + slitW;
+  const slits = [];
+  for (let r=0;r<nL;r++){
+    const a = [];
+    for (let j=-1;j<40;j++){
+      const x = mX0 + (j + 0.5 + 0.5*(r%2) + 0.16*(rnd(r*31+j*7+5)-0.5))*pitch;
+      if (x > mX1 - 0.22*pitch) break;
+      if (x > mX0 + 0.22*pitch) a.push(x);
+    }
+    if (!a.length) a.push((mX0+mX1)/2);
+    slits.push(a);
+  }
+  const flakeSpans = r => {
+    const ed = [mX0, ...slits[r].flatMap(x => [x - slitW/2, x + slitW/2]), mX1], out = [];
+    for (let k=0;k<ed.length;k+=2) if (ed[k+1] - ed[k] > 4) out.push([ed[k], ed[k+1]]);
+    return out;
+  };
+  const chains = [];
+  for (let r=0;r<nL;r++){
+    flakeSpans(r).forEach(([a, b], k) => {
+      const n = Math.max(1, Math.round((b - a)/(44/P.density)));
+      for (const dir of [-1, 1]) for (let j=0;j<n;j++){
+        const sd = r*301 + k*37 + j*17 + (dir > 0 ? 5 : 0);
+        const x = a + (j + 0.5)*(b - a)/n + (rnd(sd) - 0.5)*(b - a)/n*0.4;
+        chains.push({x, y0: dir < 0 ? rowY(r) : rowY(r) + ft, dir, r,
+                     len: bl*(0.78 + 0.34*rnd(sd+1)), ph: rnd(sd+2)*TAU, f: 1 + Math.floor(rnd(sd+3)*2)});
+      }
+    });
+  }
+  const tip = c => [c.x + 2.2*Math.sin(TAU*c.f*t + c.ph), c.y0 + c.dir*c.len];
+  const spot = c => [c.x, c.y0 + c.dir*(c.len + 5.5*kM)];
+  const levelChains = L => chains.filter(c => (c.r === L && c.dir > 0) || (c.r === L+1 && c.dir < 0));
+  const levelY = L => L < 0 ? rowY(0) - bl - 9*kM : L >= nL-1 ? (yLast + yS)/2 : (rowY(L) + ft + rowY(L+1))/2;
+  const nSup = Math.max(2, Math.round(MW/142)), supX = [], spw = 30;
+  for (let i=0;i<nSup;i++) supX.push(mX0 + MW*(i + 0.5)/nSup);
+
+  /* ---- routes: nodes with dwell times at chitosan tips ---- */
+  const xIn = mX0 - 20, xOut = mX1 + 20;
+  const fY0 = zF0 + 40*kX, fY1 = Math.max(fY0 + 1, zF1 - 24);
+  const edgeFade = x => clamp((x - xIn)/36, 0, 1)*clamp((xOut - x)/36, 0, 1);
+  const DW = 10*P.dwell;
+  const slow = [1, 1.25, 1.5, 1.7, 1.9], dwf = [1, 1.6, 2.3, 2.6, 3];
+  const nearSlit = (row, x, q) => {
+    const sl = slits[row], c = [];
+    const lefts = sl.filter(z => z < x), rights = sl.filter(z => z >= x);
+    if (lefts.length) c.push(Math.max(...lefts));
+    if (rights.length) c.push(Math.min(...rights));
+    return c[Math.floor(rnd(q)*c.length)];
+  };
+  const build = (q, sp, full) => {
+    let x = mX0 + 50 + rnd(q)*(MW - 100);
+    const yF = fY0 + rnd(q+1)*(fY1 - fY0);
+    const nodes = [{x:xIn, y:yF}, {x, y:yF}];
+    let iOut = -1;
+    for (let L=-1; L<nL; L++){
+      const stuck = !full && L === 0;
+      let tx = L < nL-1 ? nearSlit(L+1, x, q*3 + L*7 + 11)
+                        : supX.reduce((b,z) => Math.abs(z-x) < Math.abs(b-x) ? z : b, supX[0]);
+      if (stuck) tx = clamp(x + (rnd(q*5+2) < 0.5 ? -1 : 1)*(26 + 26*rnd(q*5+3)), mX0 + 12, mX1 - 12);
+      const yc = levelY(L), lo = Math.min(x, tx), hi = Math.max(x, tx);
+      const sites = levelChains(L).filter(c => c.x > lo + 4 && c.x < hi - 4)
+                                  .sort((a,b) => tx >= x ? a.x - b.x : b.x - a.x);
+      let first = true;
+      for (const c of sites){
+        if (!first && rnd(q*13 + Math.round(c.x) + L*5) < 0.35) continue;
+        const [sx, sy] = spot(c);
+        nodes.push({x:sx, y:sy, dw:DW*dwf[sp]*(0.6 + 0.8*rnd(q + c.x)), site:c});
+        first = false;
+      }
+      if (stuck){ nodes.push({x:tx, y:yc, dw:DW*dwf[sp]*2.4 + 30, jam:true}); break; }
+      nodes.push({x:tx, y:yc});
+      if (L < nL-1){
+        nodes.push({x:tx, y:rowY(L+1) - 3});
+        nodes.push({x:tx, y:rowY(L+1) + ft + 3});
+      } else nodes.push({x:tx, y:zP0 + 30});
+      x = tx;
+    }
+    if (full) nodes.push({x:Math.min(mX1 + 10, x + 110 + 60*rnd(q+9)), y:zP0 + 44 + 16*rnd(q+8)});   // drifts off in the permeate
+    else {                                             // retreat the same way and leave with the stream
+      nodes.push(...nodes.slice(2, -1).reverse().map(n => ({x:n.x, y:n.y})));
+      iOut = nodes.length - 1;
+      const yF2 = fY0 + rnd(q+6)*(fY1 - fY0);
+      nodes.push({x:nodes[iOut].x + 50, y:yF2}, {x:xOut, y:yF2});
+    }
+    let T = 0, tIn = 0, tOut = Infinity;
+    const seg = [];
+    for (let i=0;i<nodes.length;i++){
+      if (i){
+        const a = nodes[i-1], b = nodes[i], d = Math.hypot(b.x - a.x, b.y - a.y);
+        const k = i === 1 || (iOut >= 0 && i > iOut + 1) ? 0.55 : i === 2 || i === iOut + 1 ? 0.8 : slow[sp];
+        seg.push({a, b, t0:T, t1:T + d*k}); T += d*k;
+      }
+      if (i === 2) tIn = T;
+      if (i === iOut) tOut = T;
+      if (nodes[i].dw){ seg.push({a:nodes[i], b:nodes[i], t0:T, t1:T + nodes[i].dw, hold:nodes[i].site, jam:nodes[i].jam}); T += nodes[i].dw; }
+    }
+    return {nodes, seg, T, uIn:tIn/T, uOut:tOut/T};
+  };
+  const where = (rt, u) => {
+    const tau = u*rt.T;
+    let z = rt.seg[rt.seg.length-1];
+    for (const e of rt.seg) if (tau <= e.t1){ z = e; break; }
+    const w = z.t1 > z.t0 ? clamp((tau - z.t0)/(z.t1 - z.t0), 0, 1) : 1;
+    return {x:lerp(z.a.x, z.b.x, w), y:lerp(z.a.y, z.b.y, w), hold:z.hold, jam:z.jam};
+  };
+  // tumbling in the vapour, lying flat (along the gallery) inside the laminate
+  const angAt = (rt, U, q, m) => {
+    const al = rnd(q+21) < 0.5 ? 0 : Math.PI, spin = TAU*1.5*m*(rnd(q+22) < 0.5 ? -1 : 1);
+    if (U < rt.uIn) return al - spin*(rt.uIn - U);
+    if (U > rt.uOut) return al + spin*(U - rt.uOut);
+    return al + 0.12*Math.sin(TAU*5*U*m + q);
+  };
+  const blockRing = (x, y, id, al) => {
+    if (!P.showBlock) return;
+    ctx.save(); ctx.globalAlpha = al*0.85; ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = "#dc2626"; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(x, y, r0*VAP_GEOM[id].R + 5, 0, TAU); ctx.stroke(); ctx.restore();
+  };
+
+  /* ---- zones + captions ---- */
+  if (P.showZones){
+    rrect(ctx, mX0-20, zF0, mX1+20, zF1, "rgba(219,234,254,0.75)", 10);
+    rrect(ctx, mX0-20, zP0, mX1+20, zP1, "rgba(220,252,231,0.8)", 10);
+  }
+  if (P.title) text(ctx, P.title, VW/2, 18*kX, {size:18*kX, bold:true, color:"#0f172a"});
+  text(ctx, P.feedLabel, mX0-8, zF0 + 16*kX, {size:15*kX, bold:true, color:"#1e3a8a", align:"left"});
+  if (P.feedLabel && textVisible(P.feedLabel)){
+    ctx.font = `600 ${15*kX}px "Segoe UI", Arial, sans-serif`;
+    const ax = mX0 - 8 + ctx.measureText(P.feedLabel).width + 12;
+    arrow(ctx, ax, zF0 + 16*kX, ax + 56, zF0 + 16*kX, "#1e3a8a", 2.6, 8);
+  }
+  text(ctx, P.permLabel, mX0-8, zP1 - 14*kX, {size:15*kX, bold:true, color:"#15803d", align:"left"});
+  text(ctx, P.rejLabel, mX1+10, zF0 + 16*kX, {size:13*kX, bold:true, color:"#b91c1c", align:"right"});
+
+  /* ---- laminate ---- */
+  for (let r=0;r<nL;r++){
+    flakeSpans(r).forEach(([a, b], k) => {
+      rrect(ctx, a, rowY(r), b, rowY(r) + ft, shade(P.oxColor, ((r + k) % 3)*8 - 6), 3);
+    });
+  }
+  if (P.showSupport){
+    const e = [mX0];
+    for (const x of supX) e.push(x - spw/2, x + spw/2);
+    e.push(mX1);
+    for (let k=0;k<e.length;k+=2) if (e[k+1] - e[k] > 1) rrect(ctx, e[k], yS, e[k+1], yS + sH, P.supColor, 3);
+  }
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  for (const c of chains){
+    const [tx, ty] = tip(c);
+    ctx.strokeStyle = P.csColor; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(c.x, c.y0);
+    for (let i=1;i<=10;i++){
+      const u = i/10, wig = 3.2*Math.sin(u*TAU*1.25 + c.ph)*Math.sin(Math.PI*u*0.95);
+      ctx.lineTo(lerp(c.x, tx, u) + wig, c.y0 + c.dir*c.len*u);
+    }
+    ctx.stroke();
+    ctx.fillStyle = P.csTip; ctx.beginPath(); ctx.arc(tx, ty, 3, 0, TAU); ctx.fill();
+  }
+
+  /* ---- idle feed stream: the whole mixture drifts left to right ---- */
+  for (let i=0;i<P.nFeed;i++){
+    const sp = i % SPN, q = 700 + i*13, id = VAP_SPECIES[sp].id;
+    const u = frac(rnd(q) + s*t), ph = rnd(q+3)*TAU;
+    const x = xIn + u*(xOut - xIn), y = fY0 + rnd(q+2)*(fY1 - fY0) + 4*Math.sin(TAU*(1 + i % 2)*t + ph);
+    vapMol(ctx, id, x, y, r0, ph + TAU*t*(i % 2 ? 1 : -1), edgeFade(x), P.showHalo ? VAP_SPECIES[sp].tint : null);
+  }
+
+  /* ---- rejected: bump the surface (bulky) or squeeze in and back out ---- */
+  for (let sp=1; sp<SPN; sp++){
+    const id = VAP_SPECIES[sp].id, tint = P.showHalo ? VAP_SPECIES[sp].tint : null;
+    for (let i=0;i<nRej[sp];i++){
+      const q = 3000 + sp*211 + i*17;
+      if (rejStyle[sp] === "surface"){
+        const u = frac(rnd(q) + s*t), x = xIn + u*(xOut - xIn);
+        const yBase = fY0 + rnd(q+1)*(fY1 - fY0), yc = rowY(0) - bl - r0*VAP_GEOM[id].R*0.75 - 3;
+        const tryX = mX0 + (0.1 + 0.8*rnd(q+2))*MW, sg = MW*0.06;
+        const bump = Math.exp(-((x - tryX)**2)/(2*sg*sg));
+        let y = yBase + (yc - yBase)*bump + (1 - bump)*4*Math.sin(TAU*(1 + i % 2)*t + rnd(q+5)*TAU);
+        y -= bump > 0.8 ? 2*Math.abs(Math.sin(TAU*14*t + q)) : 0;
+        const al = edgeFade(x);
+        if (bump > 0.6) blockRing(x, y, id, al*smooth((bump - 0.6)/0.3));
+        // tumbles with the stream (a function of u, so the loop closes), lies flat against the surface
+        const spinA = uu => rnd(q+3)*TAU + TAU*2*uu*(i % 2 ? 1 : -1);
+        const flat = Math.round(spinA((tryX - xIn)/(xOut - xIn))/Math.PI)*Math.PI;
+        vapMol(ctx, id, x, y, r0, lerp(spinA(u), flat, smooth(bump/0.8)), al, tint);
+      } else {
+        const rt = build(q, sp, false), U = frac(rnd(q+4) + s*t), p = where(rt, U);
+        const al = p.y < zF1 ? edgeFade(p.x) : 1;
+        if (p.hold && P.showHB){
+          const [hx, hy] = tip(p.hold);
+          ctx.save(); ctx.setLineDash([2,3]); ctx.globalAlpha = al; ctx.strokeStyle = VAP_SPECIES[sp].tint; ctx.lineWidth = 1.4;
+          ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(p.x, p.y); ctx.stroke(); ctx.restore();
+        }
+        const jig = p.jam ? 1.6*Math.sin(TAU*9*t + q) : 0;
+        if (p.jam) blockRing(p.x + jig, p.y, id, al);
+        vapMol(ctx, id, p.x + jig, p.y, r0, angAt(rt, U, q, 1), al, tint);
+      }
+    }
+  }
+
+  /* ---- permeating: H2O fast, MeOH slower, EtOH rarely ---- */
+  for (let sp=0; sp<SPN; sp++){
+    const {id, m} = VAP_SPECIES[sp], n = nPass[sp];
+    if (!n) continue;
+    const tint = P.showHalo ? VAP_SPECIES[sp].tint : null;
+    for (let i=0;i<Math.ceil(n/m)*m;i++){
+      const grp = Math.floor(i/m), j = i % m, q = 11 + sp*1000 + grp*7;
+      const rt = build(q, sp, true);
+      const U = frac((s*t + rnd(q+4)*m + j)/m), p = where(rt, U);
+      const al = clamp(Math.min(1, (1 - U)/0.05, p.y < zF1 ? edgeFade(p.x) : 1), 0, 1);
+      if (p.hold && P.showHB){
+        const [hx, hy] = tip(p.hold);
+        ctx.save(); ctx.setLineDash([2,3]); ctx.globalAlpha = al; ctx.strokeStyle = VAP_SPECIES[sp].tint; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(p.x, p.y); ctx.stroke(); ctx.restore();
+      }
+      const jig = p.hold ? 1.2*Math.sin(TAU*6*t + q) : 0;
+      vapMol(ctx, id, p.x + jig, p.y, r0, angAt(rt, U, q, m), al, tint);
+    }
+  }
+
+  /* ---- driving force + laminate bracket ---- */
+  arrow(ctx, mX0 - 38, zF1 - 4, mX0 - 38, yS + sH, "#0284c7", 3, 10);
+  rtext(ctx, P.dpLabel, mX0 - 52, (zF1 + yS)/2, -Math.PI/2, {size:14*kX, bold:true, color:"#0284c7"});
+  if (P.membLabel && textVisible(P.membLabel)){
+    const bx = mX1 + 12, b0 = rowY(0), b1 = yLast;
+    ctx.strokeStyle = "#475569"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(bx-5, b0); ctx.lineTo(bx, b0); ctx.lineTo(bx, b1); ctx.lineTo(bx-5, b1); ctx.stroke();
+    rtext(ctx, P.membLabel, bx + 14*kX, (b0 + b1)/2, Math.PI/2, {size:14*kX, bold:true, color:"#334155"});
+  }
+  if (P.showSupport) text(ctx, P.supLabel, mX1 + 8, yS + sH/2 + 14, {size:12*kX, color:"#475569", align:"left"});
+
+  /* ---- key: molecule, kinetic diameter, how much gets through ---- */
+  if (P.showPanel){
+    const px = panX, y0 = zF0, y1 = zP1;
+    rrect(ctx, px, y0, px + panW, y1, "rgba(248,250,252,0.95)", 10, "#e2e8f0", 1.2);
+    text(ctx, P.keyTitle, px + 14, y0 + 18*kX, {size:14*kX, bold:true, color:"#0f172a", align:"left"});
+    text(ctx, P.barTitle, px + 176, y0 + 18*kX, {size:12*kX, bold:true, color:"#475569", align:"left"});
+    const flux = nPass.map((n, k) => n/VAP_SPECIES[k].m), fMax = Math.max(1e-9, ...flux);
+    const top = y0 + 62*kX, bot = y1 - 84, dy = (bot - top)/(SPN - 1);
+    for (let k=0;k<SPN;k++){
+      const {id, tint} = VAP_SPECIES[k], y = top + k*dy;
+      vapMol(ctx, id, px + 42, y, r0, 0, 1, P.showHalo ? tint : null);
+      text(ctx, names[k], px + 80, y - 8*kX, {size:14*kX, bold:true, color:"#0f172a", align:"left"});
+      if (diam[k]) text(ctx, "d = " + diam[k] + " nm", px + 80, y + 9*kX, {size:12*kX, color:"#475569", align:"left"});
+      if (flux[k] > 0){
+        rrect(ctx, px + 176, y - 6, px + 176 + 96, y + 6, "#e2e8f0", 3);
+        rrect(ctx, px + 176, y - 6, px + 176 + Math.max(6, 96*flux[k]/fMax), y + 6, tint, 3);
+      } else text(ctx, P.blockLabel, px + 176, y, {size:12*kX, bold:true, color:"#b91c1c", align:"left"});
+    }
+    // laminate legend
+    const ly = y1 - 40;
+    rrect(ctx, px + 16, ly - 4, px + 38, ly + 4, P.oxColor, 2);
+    text(ctx, P.goLabel, px + 46, ly, {size:12*kX, color:"#334155", align:"left"});
+    ctx.strokeStyle = P.csColor; ctx.lineWidth = 2.6; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(px + 150, ly + 6); ctx.quadraticCurveTo(px + 156, ly - 1, px + 150, ly - 7); ctx.stroke();
+    ctx.fillStyle = P.csTip; ctx.beginPath(); ctx.arc(px + 150, ly - 7, 2.6, 0, TAU); ctx.fill();
+    text(ctx, P.csLabel, px + 162, ly, {size:12*kX, color:"#334155", align:"left"});
+    text(ctx, P.noteLabel, px + 16, ly + 24, {size:11.5*kX, italic:true, color:"#475569", align:"left"});
+  }
+  ctx.restore();
+}
+
 /* ===================== gas transport mechanisms (six panels, one per mode) ===================== */
 function drawMech(ctx,t,P,W,H){
   const s = W/600, ts = s*P.textSize/100;
@@ -4866,6 +5716,139 @@ const TEMPLATES = {
       {key:"leanLabel", label:"Lean amine label",   type:"text", def:"lean amine"},
       {key:"richLabel", label:"Rich amine label",   type:"text", def:"rich amine"},
       {key:"steamLabel",label:"Steam label",        type:"text", def:"steam"},
+    ],
+  },
+  glycol: {
+    name: "Gas dehydration — glycol (TEG) absorption",
+    desc: "Glycol dehydration: wet gas enters the bottom of a tray contactor and bubbles up through lean triethylene glycol (TEG) flowing down across the trays; H₂O dissolves in the glycol (ringed, carried in the liquid) while the dry gas leaves overhead. The rich TEG is warmed in the lean/rich heat exchanger and regenerated in the still column on a fired reboiler (~200 °C), where the water boils off as vapour; the hot lean TEG is pumped back. Carrier gas selectable (natural gas / H₂ / CO₂).",
+    draw: drawGlycol,
+    canvas: {w:900, h:560},
+    anim: {duration:8, fps:20},
+    params: [
+      {key:"carrier",   label:"Gas being dried",      type:"select", def:"CH4", options:DEHY_CARRIERS},
+      {key:"nGas",      label:"Gas molecules",        type:"range", min:4, max:30, step:1, def:14},
+      {key:"nWater",    label:"H₂O molecules",        type:"range", min:2, max:16, step:1, def:8},
+      {key:"speed",     label:"Speed (loops)",        type:"range", min:1, max:3, step:1, def:1},
+      {key:"molSize",   label:"Molecule size %",      type:"range", min:60, max:160, step:5, def:100},
+      {key:"textSize",  label:"Text size %",          type:"range", min:60, max:160, step:5, def:100},
+      {key:"leanColor", label:"Lean TEG",             type:"color", def:"#7dd3fc"},
+      {key:"richColor", label:"Rich TEG",             type:"color", def:"#1d4ed8"},
+      {key:"title",     label:"Title",                type:"text", def:""},
+      {key:"wetLabel",  label:"Feed label",           type:"text", def:"Wet gas"},
+      {key:"dryLabel",  label:"Product label",        type:"text", def:"Dry gas"},
+      {key:"vapLabel",  label:"Vapour label",         type:"text", def:"Water vapour"},
+      {key:"conLabel",  label:"Contactor label",      type:"text", def:"Contactor"},
+      {key:"leanLabel", label:"Lean label",           type:"text", def:"Lean TEG"},
+      {key:"richLabel", label:"Rich label",           type:"text", def:"Rich TEG (+ H₂O)"},
+      {key:"hxLabel",   label:"Exchanger label",      type:"text", def:"Heat exch."},
+      {key:"stillLabel",label:"Still label",          type:"text", def:"Still column"},
+      {key:"rebLabel",  label:"Reboiler label",       type:"text", def:"Reboiler (~200 °C)"},
+    ],
+  },
+  compress: {
+    name: "Gas dehydration — compression + cooling (knock-out)",
+    desc: "Dehydration by compression and cooling: the wet gas is compressed (molecules pack closer, the gas heats up — red halo), then cooled in a finned air cooler with fans; once below its dew point the water vapour condenses into droplets that drop out in the knock-out drum (mist pad on top) and are drained. A set share of the H₂O stays as vapour — compression alone lowers the dew point but does not dry the gas completely. Carrier gas selectable.",
+    draw: drawCompress,
+    canvas: {w:960, h:460},
+    anim: {duration:10, fps:20},
+    params: [
+      {key:"carrier",   label:"Gas being dried",      type:"select", def:"CH4", options:DEHY_CARRIERS},
+      {key:"nGas",      label:"Gas molecules",        type:"range", min:6, max:60, step:1, def:40},
+      {key:"nWater",    label:"H₂O molecules",        type:"range", min:2, max:24, step:1, def:15},
+      {key:"slip",      label:"H₂O left in gas %",    type:"range", min:0, max:60, step:5, def:20},
+      {key:"speed",     label:"Speed (loops)",        type:"range", min:1, max:3, step:1, def:1},
+      {key:"molSize",   label:"Molecule size %",      type:"range", min:60, max:160, step:5, def:100},
+      {key:"textSize",  label:"Text size %",          type:"range", min:60, max:160, step:5, def:100},
+      {key:"title",     label:"Title",                type:"text", def:""},
+      {key:"wetLabel",  label:"Feed label",           type:"text", def:"Wet gas"},
+      {key:"compLabel", label:"Compressor label",     type:"text", def:"Compressor"},
+      {key:"hotLabel",  label:"Hot-gas label",        type:"text", def:"P ↑  T ↑"},
+      {key:"coolLabel", label:"Cooler label",         type:"text", def:"Air cooler"},
+      {key:"coldLabel", label:"Cooling note",         type:"text", def:"T ↓ → H₂O condenses"},
+      {key:"sepLabel",  label:"Drum label",           type:"text", def:"Knock-out drum"},
+      {key:"dryLabel",  label:"Product label",        type:"text", def:"Dry gas"},
+      {key:"waterLabel",label:"Water label",          type:"text", def:"Liquid water"},
+    ],
+  },
+  adsorb: {
+    name: "Gas dehydration — adsorption on silica gel (twin beds)",
+    desc: "Adsorptive dehydration with two silica-gel beds: humid gas flows through the bed on line, H₂O sticks to the beads just behind a moving mass-transfer front (indicating gel turns from blue to pink as it loads) and dry gas leaves; meanwhile the other bed is heated (red glow, heater) and its water desorbs and is vented. The valves swap halfway through the loop. A magnifier bowl under the lower bed shows the beads taking up and releasing water. Carrier gas selectable.",
+    draw: drawAdsorb,
+    canvas: {w:960, h:600},
+    anim: {duration:8, fps:20},
+    params: [
+      {key:"carrier",   label:"Gas being dried",      type:"select", def:"CH4", options:DEHY_CARRIERS},
+      {key:"nGas",      label:"Gas molecules",        type:"range", min:4, max:40, step:1, def:18},
+      {key:"nWater",    label:"H₂O per bed",          type:"range", min:4, max:30, step:1, def:16},
+      {key:"speed",     label:"Speed (loops)",        type:"range", min:1, max:3, step:1, def:1},
+      {key:"molSize",   label:"Molecule size %",      type:"range", min:60, max:160, step:5, def:100},
+      {key:"textSize",  label:"Text size %",          type:"range", min:60, max:160, step:5, def:100},
+      {key:"freshColor",label:"Dry gel",              type:"color", def:"#3b82f6"},
+      {key:"wetColor",  label:"Loaded gel",           type:"color", def:"#ec4899"},
+      {key:"showBowl",  label:"Magnified beads",      type:"checkbox", def:true},
+      {key:"title",     label:"Title",                type:"text", def:""},
+      {key:"humidLabel",label:"Feed label",           type:"text", def:"Humid gas"},
+      {key:"dryLabel",  label:"Product label",        type:"text", def:"Dry gas"},
+      {key:"adsLabel",  label:"Adsorbing badge",      type:"text", def:"Adsorbing"},
+      {key:"regLabel",  label:"Regenerating badge",   type:"text", def:"Regenerating (heat)"},
+      {key:"ventLabel", label:"Vent label",           type:"text", def:"H₂O vapour out"},
+      {key:"gelLabel",  label:"Bead label",           type:"text", def:"Silica gel"},
+    ],
+  },
+  goVapour: {
+    name: "GO/CS laminate — sieving H₂O from alcohol vapours",
+    desc: "A mixed vapour (H₂O, methanol, ethanol, isopropanol, n-butanol) streams over a GO/chitosan laminate. H₂O, the smallest (≈0.26 nm) and the best H-bonder, drops in and hops from one chitosan tip to the next down the galleries and leaves in the permeate. Methanol gets through more slowly and less often; ethanol mostly squeezes into the first gallery, jams (red ring) and backs out; isopropanol and n-butanol are too bulky and only bump the outer surface. Ball-and-stick molecules with united CH₃/CH₂ carbons; the key lists the kinetic diameters and a qualitative bar of how much of each gets through (set by the counts). Permeation counts per species are adjustable.",
+    draw: drawGoVapour,
+    canvas: {w:1020, h:566},
+    anim: {duration:8, fps:20},
+    params: [
+      {key:"pH2O",      label:"H₂O passing",          type:"range", min:0, max:24, step:1, def:10},
+      {key:"pMeOH",     label:"MeOH passing",         type:"range", min:0, max:16, step:1, def:4},
+      {key:"pEtOH",     label:"EtOH passing",         type:"range", min:0, max:12, step:1, def:3},
+      {key:"pIPA",      label:"IPA passing",          type:"range", min:0, max:12, step:1, def:0},
+      {key:"pBuOH",     label:"n-BuOH passing",       type:"range", min:0, max:12, step:1, def:0},
+      {key:"rMeOH",     label:"MeOH turned back",     type:"range", min:0, max:8, step:1, def:1},
+      {key:"rEtOH",     label:"EtOH turned back",     type:"range", min:0, max:8, step:1, def:2},
+      {key:"rIPA",      label:"IPA turned back",      type:"range", min:0, max:8, step:1, def:3},
+      {key:"rBuOH",     label:"n-BuOH turned back",   type:"range", min:0, max:8, step:1, def:3},
+      {key:"nFeed",     label:"Feed-stream molecules",type:"range", min:0, max:30, step:1, def:10},
+      {key:"speed",     label:"Speed (loops)",        type:"range", min:1, max:3, step:1, def:1},
+      {key:"dwell",     label:"Sorption stop ×",      type:"range", min:0, max:5, step:0.5, def:1.5},
+      {key:"layers",    label:"Flake layers",         type:"range", min:2, max:6, step:1, def:4},
+      {key:"flakeLen",  label:"Flake length %",       type:"range", min:50, max:200, step:5, def:100},
+      {key:"interlayer",label:"Gallery height %",     type:"range", min:70, max:160, step:5, def:100},
+      {key:"density",   label:"Chitosan density",     type:"range", min:0.5, max:4, step:0.5, def:1.5},
+      {key:"molSize",   label:"Molecule size %",      type:"range", min:60, max:160, step:5, def:100},
+      {key:"textSize",  label:"Text size %",          type:"range", min:60, max:160, step:5, def:100},
+      {key:"oxColor",   label:"GO flakes",            type:"color", def:"#c2621f"},
+      {key:"csColor",   label:"Chitosan",             type:"color", def:"#4c9a50"},
+      {key:"csTip",     label:"Chitosan end",         type:"color", def:"#166534"},
+      {key:"supColor",  label:"Support",              type:"color", def:"#1e293b"},
+      {key:"showHalo",  label:"Colour halo per species", type:"checkbox", def:true},
+      {key:"showHB",    label:"H-bond dashes",        type:"checkbox", def:true},
+      {key:"showBlock", label:"Red ring when blocked",type:"checkbox", def:true},
+      {key:"showZones", label:"Feed / permeate boxes",type:"checkbox", def:true},
+      {key:"showSupport",label:"Porous support",      type:"checkbox", def:true},
+      {key:"showPanel", label:"Key panel",            type:"checkbox", def:true},
+      {key:"title",     label:"Title",                type:"text", def:""},
+      {key:"feedLabel", label:"Feed label",           type:"text", def:"Mixed vapour feed"},
+      {key:"permLabel", label:"Permeate label",       type:"text", def:"Permeate: H₂O-rich"},
+      {key:"rejLabel",  label:"Rejected label",       type:"text", def:"bulky alcohols turned back"},
+      {key:"membLabel", label:"Laminate label",       type:"text", def:"GO/CS laminate"},
+      {key:"supLabel",  label:"Support label",        type:"text", def:"support"},
+      {key:"dpLabel",   label:"Driving-force label",  type:"text", def:"Δp"},
+      {key:"keyTitle",  label:"Key title",            type:"text", def:"Vapour molecules"},
+      {key:"barTitle",  label:"Bar header",           type:"text", def:"gets through"},
+      {key:"blockLabel",label:"Blocked text",         type:"text", def:"✕ rejected"},
+      {key:"nmH2O",     label:"H₂O name",             type:"text", def:"Water"},
+      {key:"nmMeOH",    label:"MeOH name",            type:"text", def:"Methanol"},
+      {key:"nmEtOH",    label:"EtOH name",            type:"text", def:"Ethanol"},
+      {key:"nmIPA",     label:"IPA name",             type:"text", def:"Isopropanol"},
+      {key:"nmBuOH",    label:"n-BuOH name",          type:"text", def:"n-Butanol"},
+      {key:"diams",     label:"Kinetic diameters (nm, comma list)", type:"text", def:"0.26, 0.38, 0.45, 0.47, 0.50"},
+      {key:"goLabel",   label:"GO legend",            type:"text", def:"GO flake"},
+      {key:"csLabel",   label:"Chitosan legend",      type:"text", def:"chitosan (–OH, –NH₂)"},
+      {key:"noteLabel", label:"Key note",             type:"text", def:"size sieving + H₂O affinity"},
     ],
   },
   mech: {
