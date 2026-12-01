@@ -5429,6 +5429,460 @@ function drawGoVapour(ctx,t,P,W,H){
   ctx.restore();
 }
 
+/* ===================== graphene nanopore / GO laminate: H2 vs CO2 sieving (3D ball-and-stick) ===================== */
+// Atomistic sheets (every carbon drawn), seen at an angle: feed above, permeate below.
+// mode "graphene": one sheet with an H-terminated nanopore; H2 slips through end-on, CO2 is blocked on the pore.
+// mode "go": two stacked GO layers, each two flakes with an inter-flake slit (slits offset); epoxy / -OH on both
+// faces (sp3 carbons puckered toward their O), C=O / -OH on the flake edges. H2 drops through the top slit,
+// hops from one gallery O group to the next along the interlayer gallery and leaves through the bottom slit;
+// CO2 is blocked at the slit or held on O groups. Sizes in Å; molecules space-filling, sheets ball-and-stick.
+const GNP = {key:null, m:null};
+const GNP_DR = {C:0.36, H:0.38, O:0.46};                     // display radii of sheet atoms (Å)
+function gnpSheet(M, o){                                      // o: {z0, shift, cut(x,y), GO, oxFrac, seed, layer}
+  const a = 1.42, s3 = Math.sqrt(3), {atoms, bonds} = M, z0 = o.z0;
+  const kk = (x,y) => Math.round(x*4) + "," + Math.round(y*4), idx = new Map(), first = atoms.length;
+  for (let n1=-40;n1<=40;n1++) for (let n2=-26;n2<=26;n2++){
+    const x = n1*s3*a + n2*s3*a/2 - s3*a/2 + o.shift[0], y0 = n2*1.5*a - a/2 + o.shift[1];
+    for (const [y, sub] of [[y0,0],[y0+a,1]]){
+      if (Math.abs(x) > M.SW || Math.abs(y) > M.SH || o.cut(x,y)) continue;
+      idx.set(kk(x,y), atoms.length); atoms.push({el:"C", x, y, z:z0, sub, nb:[], L:o.layer});
+    }
+  }
+  const DIRS = [[[0,1],[-s3/2,-0.5],[s3/2,-0.5]], [[0,-1],[-s3/2,0.5],[s3/2,0.5]]];
+  const rim = [], last = atoms.length;
+  for (let i=first;i<last;i++){
+    const p = atoms[i];
+    for (const d of DIRS[p.sub]){
+      const qx = p.x + a*d[0], qy = p.y + a*d[1], j = idx.get(kk(qx,qy));
+      if (j !== undefined){ p.nb.push(j); if (j > i) bonds.push([i,j]); }
+      else if (o.cut(qx,qy) && Math.abs(qx) <= M.SW && Math.abs(qy) <= M.SH) rim.push([i, d[0], d[1]]);
+    }
+  }
+  const add = (el, x, y, z, bondTo) => { atoms.push({el, x, y, z, L:o.layer}); if (bondTo !== undefined) bonds.push([bondTo, atoms.length-1]); return atoms.length-1; };
+  const rimAt = [];
+  rim.forEach(([i, dx, dy], k) => {
+    const c = atoms[i];
+    if (!o.GO){ rimAt.push(add("H", c.x + 1.09*dx, c.y + 1.09*dy, z0, i)); return; }
+    if (k % 2 === 0) rimAt.push(add("O", c.x + 1.23*dx, c.y + 1.23*dy, z0, i));                 // carbonyl
+    else {                                                                                       // hydroxyl
+      const s = (k >> 1) % 2 ? 1 : -1, oi = add("O", c.x + 1.36*dx, c.y + 1.36*dy, z0 + 0.25*s, i);
+      rimAt.push(oi);
+      add("H", atoms[oi].x + 0.55*dx - 0.45*dy, atoms[oi].y + 0.55*dy + 0.45*dx, atoms[oi].z + 0.62*s, oi);
+    }
+  });
+  if (o.GO && o.oxFrac > 0){
+    const r = prng(o.seed*7919 + 13 + o.layer*101), n = last - first, used = new Uint8Array(n);
+    const order = [...Array(n).keys()].map(k => k + first);
+    for (let i=n-1;i>0;i--){ const j = Math.floor(r()*(i+1)); [order[i], order[j]] = [order[j], order[i]]; }
+    const free = i => !used[i-first] && atoms[i].nb.length === 3 && !o.nearCut(atoms[i].x, atoms[i].y) &&
+                      Math.abs(atoms[i].x) < M.SW - 1.2 && Math.abs(atoms[i].y) < M.SH - 1.2;
+    const mark = i => { used[i-first] = 1; for (const j of atoms[i].nb) used[j-first] = 1; };
+    const target = Math.round(n*o.oxFrac/100);
+    let made = 0;
+    for (const i of order){
+      if (made >= target) break;
+      if (!free(i)) continue;
+      const side = r() < 0.5 ? 1 : -1, c = atoms[i];
+      let oi;
+      if (r() < 0.5){                                         // epoxy across bond i-j
+        const j = c.nb.find(free); if (j === undefined) continue;
+        const d = atoms[j]; mark(i); mark(j);
+        c.z = d.z = z0 + 0.2*side;
+        oi = add("O", (c.x+d.x)/2, (c.y+d.y)/2, z0 + 1.22*side, i); bonds.push([j, oi]);
+        M.groupO.push({o:oi, side, kind:"epoxy", layer:o.layer});
+      } else {                                                // hydroxyl on i
+        mark(i); c.z = z0 + 0.28*side;
+        oi = add("O", c.x, c.y, c.z + 1.43*side, i); const th = r()*TAU;
+        add("H", c.x + 0.9*Math.cos(th), c.y + 0.9*Math.sin(th), atoms[oi].z + 0.32*side, oi);
+        M.groupO.push({o:oi, side, kind:"hydroxyl", layer:o.layer});
+      }
+      made++;
+    }
+  }
+  return rimAt;
+}
+function gnpModel(P){
+  const GO = P.mode === "go";
+  const key = [P.sheetW, P.sheetH, P.poreR, P.mode, P.oxFrac, P.seed, P.dSpace, P.slitW, P.slitX].join("|");
+  if (GNP.key === key) return GNP.m;
+  const M = {atoms:[], bonds:[], groupO:[], SW:P.sheetW, SH:P.sheetH, GO};
+  if (!GO){
+    const R = P.poreR, rimAt = gnpSheet(M, {z0:0, shift:[0,0], cut:(x,y) => Math.hypot(x,y) < R, nearCut:() => true, GO:false, layer:0});
+    let rAp = R;
+    for (const k of rimAt){ const p = M.atoms[k]; rAp = Math.min(rAp, Math.hypot(p.x,p.y) - GNP_DR[p.el]); }
+    for (const p of M.atoms) if (p.el === "C" && p.nb.length < 3 && Math.hypot(p.x,p.y) < R + 1.6) rAp = Math.min(rAp, Math.hypot(p.x,p.y) - GNP_DR.C);
+    M.rAp = rAp; M.planes = [0];
+  } else {
+    const d = P.dSpace, w = P.slitW/2, xs = P.slitX/100*P.sheetW;
+    M.slits = [-xs, xs]; M.planes = [0, -d]; M.d = d;
+    M.clear = [];
+    [[0, -xs, [0,0]], [1, xs, [0.71, 1.23]]].forEach(([L, sx, sh]) => {
+      const rimAt = gnpSheet(M, {z0:-d*L, shift:sh, cut:(x) => Math.abs(x - sx) < w, nearCut:(x) => Math.abs(x - sx) < w + 2.2,
+                                 GO:true, oxFrac:P.oxFrac, seed:P.seed, layer:L});
+      // clear slit width: rim atoms (and edge carbons) on either side of the slit
+      let lo = -1e9, hi = 1e9;
+      for (const p of M.atoms) if (p.L === L && Math.abs(p.x - sx) < w + 2){
+        const r = GNP_DR[p.el]; if (p.x < sx) lo = Math.max(lo, p.x + r); else hi = Math.min(hi, p.x - r);
+      }
+      M.clear.push(hi - lo);
+    });
+    // surface sites for CO2 (top face of the top layer) and gallery sites for H2 hops
+    M.topO = M.groupO.filter(g => g.layer === 0 && g.side > 0).map(g => g.o);
+    M.galO = M.groupO.filter(g => (g.layer === 0 && g.side < 0) || (g.layer === 1 && g.side > 0)).map(g => g.o)
+                     .filter(i => M.atoms[i].x > -xs + 2 && M.atoms[i].x < xs - 2).sort((i,j) => M.atoms[i].x - M.atoms[j].x);
+    const front = (kind) => { let b = null; for (const g of M.groupO) if (g.layer === 0 && g.side > 0 && g.kind === kind){
+      const p = M.atoms[g.o]; if ((kind === "epoxy" ? p.x < -xs - 1.5 : p.x > 2) && (b == null || p.y < M.atoms[b].y)) b = g.o; } return b; };
+    M.groups = {epoxy:front("epoxy"), hydroxyl:front("hydroxyl")};
+  }
+  GNP.key = key; GNP.m = M;
+  return M;
+}
+function gnpPath(keys, u){                                    // Catmull-Rom through timed keys [t,x,y,z]
+  let i = 0; while (i < keys.length-2 && u > keys[i+1][0]) i++;
+  const k0 = keys[Math.max(0,i-1)], k1 = keys[i], k2 = keys[i+1], k3 = keys[Math.min(keys.length-1,i+2)];
+  const v = clamp((u - k1[0])/Math.max(1e-6, k2[0]-k1[0]), 0, 1), v2 = v*v, v3 = v2*v;
+  const out = [];
+  for (let c=1;c<=3;c++) out.push(0.5*((2*k1[c]) + (-k0[c]+k2[c])*v + (2*k0[c]-5*k1[c]+4*k2[c]-k3[c])*v2 + (-k0[c]+3*k1[c]-3*k2[c]+k3[c])*v3));
+  return out;
+}
+function drawGnPore(ctx,t,P,W,H){
+  const kT = Math.min(W/960, H/600)*(P.textSize ?? 100)/100, GO = P.mode === "go";
+  const M = gnpModel(P), SW = P.sheetW, SH = P.sheetH, sp = P.speed;
+  const kA = P.atomScale/100, kM = P.molSize/100;
+  const rH2 = 0.95*kM, rC = 1.05*kM, rO = 1.25*kM;
+  const zBot = GO ? -M.d : 0;                                 // lowest sheet plane
+  /* camera */
+  const yaw = (P.yaw + P.orbit*Math.sin(TAU*t))*Math.PI/180, pit = P.pitch*Math.PI/180;
+  const cS = Math.cos(pit), sS = Math.sin(pit);
+  const p0 = (x,y,z,c,sn) => { const xp = x*c - y*sn, yp = x*sn + y*c; return [xp, -(yp*cS + z*sS), yp*sS - z*cS]; };
+  let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+  for (const d of [P.yaw - P.orbit, P.yaw, P.yaw + P.orbit]){
+    const c = Math.cos(d*Math.PI/180), sn = Math.sin(d*Math.PI/180);
+    for (const x of [-SW, SW]) for (const y of [-SH, SH]) for (const z of [11, zBot - 11]){
+      const [u,v] = p0(x,y,z,c,sn); bx0 = Math.min(bx0,u); bx1 = Math.max(bx1,u); by0 = Math.min(by0,v); by1 = Math.max(by1,v);
+    }
+  }
+  const padL = 40*kT, padR = (P.showPanel ? 250 : 30)*kT, padT = 20*kT, padB = 20*kT;
+  const SC = Math.min((W - padL - padR)/(bx1 - bx0), (H - padT - padB)/(by1 - by0))*P.zoom/100;
+  const OX = padL + (W - padL - padR)/2 - (bx0+bx1)/2*SC, OY = padT + (H - padT - padB)/2 - (by0+by1)/2*SC;
+  const cP = Math.cos(yaw), sP = Math.sin(yaw);
+  const proj = (x,y,z) => { const p = p0(x,y,z,cP,sP); return [p[0]*SC + OX, p[1]*SC + OY, p[2]]; };
+  const RGB = {C:hex2rgb(P.cColor), O:hex2rgb(P.oColor), H:hex2rgb(P.hColor)};
+  const h2RGB = hex2rgb(P.h2Color), cRGB = hex2rgb(P.co2C), oRGB = hex2rgb(P.co2O);
+  /* ---- molecules ---- */
+  const items = [];                                           // {z, d, f}
+  const sprite = (x,y,z,r,rgb,al) => {
+    const p = proj(x,y,z);
+    items.push({z, d:p[2], f:() => { const s = sphereSprite(r*SC, rgb); ctx.globalAlpha = al; ctx.drawImage(s.cv, p[0]-s.half, p[1]-s.half, s.size, s.size); ctx.globalAlpha = 1; }});
+  };
+  const tumble = (seed, u, k) => {
+    const th = TAU*(rnd(seed) + k*u), ph = TAU*(rnd(seed+1) + (k+1)*u);
+    return [Math.sin(th)*Math.cos(ph), Math.sin(th)*Math.sin(ph), Math.cos(th)];
+  };
+  const blendAx = (ax, to, b) => { const v = ax.map((c,i) => lerp(c, to[i], b)); const l = Math.hypot(...v) || 1; return v.map(c => c/l); };
+  const mol = (type, pos, ax, al) => {
+    if (al < 0.01) return;
+    const [x,y,z] = pos;
+    if (type === "H2"){
+      for (const s of [-1,1]) sprite(x + s*0.37*ax[0], y + s*0.37*ax[1], z + s*0.37*ax[2], rH2, h2RGB, al);
+    } else {
+      sprite(x, y, z, rC, cRGB, al);
+      for (const s of [-1,1]) sprite(x + s*1.16*ax[0]*kM, y + s*1.16*ax[1]*kM, z + s*1.16*ax[2]*kM, rO, oRGB, al);
+    }
+  };
+  const feedPt = (sd, zlo, zhi) => [(rnd(sd)*2-1)*(SW-3), (rnd(sd+1)*2-1)*(SH-3), lerp(zlo, zhi, rnd(sd+2))];
+  const fadeA = u => smooth(u/0.08)*(1 - smooth((u - 0.92)/0.08));
+  // cross-flow: the feed streams left -> right over the sheet and fades out downstream (nothing piles up)
+  const XU = -SW - 3, XD = SW + 3;
+  const upPt = (sd, zlo, zhi) => [XU, (rnd(sd+1)*2-1)*(SH-3), lerp(zlo, zhi, rnd(sd+2))];
+  const dnPt = (sd, zlo, zhi) => [XD, (rnd(sd+1)*2-1)*(SH-3), lerp(zlo, zhi, rnd(sd+2))];
+  const fadeE = u => smooth(u/0.1)*(1 - smooth((u - 0.88)/0.12));
+  for (let i=0;i<P.nFeed;i++){                                // loop-safe: phase = frac(speed*t + r)
+    const sd = 1000 + i*17, u = ((sp*t + rnd(sd+3)) % 1 + 1) % 1, y = (rnd(sd+1)*2-1)*(SH-2), z = lerp(4.5, 9.5, rnd(sd+2));
+    const pos = [lerp(XU, XD, u), y + 0.8*Math.sin(TAU*(2*u + rnd(sd+4))), z + 0.6*Math.sin(TAU*(3*u + rnd(sd+5)))];
+    mol(rnd(900+i) < P.feedH2/100 ? "H2" : "CO2", pos, tumble(sd+6, u, 1 + (sd % 3)), fadeE(u));
+  }
+  // entrance events (H2 in, CO2 turned away) share evenly spaced slots so they never meet in the pore / slit
+  const nH = P.nPass, nB = P.nBlock, N = nH + nB, slots = [];
+  for (let k=0;k<N;k++) slots.push(Math.floor((k+1)*nH/N) > Math.floor(k*nH/N) ? "H2" : "CO2");
+  const xIn = GO ? M.slits[0] : 0, xOut = GO ? M.slits[1] : 0;
+  let crossing = 0; const blockAl = [], hopLinks = [];
+  slots.forEach((type, k) => {
+    const sd = 5000 + k*37, j = (q) => (rnd(sd+q) - 0.5);
+    if (type === "H2"){
+      const uIn = GO ? 0.22 : 0.5, u = ((sp*t + uIn - k/N) % 1 + 1) % 1;
+      const uGone = GO ? 0.97 : 0.84, al = smooth(u/0.08)*(1 - smooth((u - uGone + 0.14)/0.14));
+      const S = upPt(sd, 7, 9.5);
+      let keys, alignB;
+      if (!GO){
+        const ex = j(20)*2, ey = j(21)*2;
+        keys = [[0,...S], [0.22, S[0]*0.45, S[1]*0.5, 7], [0.36, j(9)*0.8, j(10)*0.8, 4.2], [0.44, 0, 0, 2.0], [0.5, 0, 0, 0],
+                [0.56, 0, 0, -2.2], [0.7, ex*0.6, ey*0.6, -6], [0.84, ex, ey, -10], [1, ex, ey, -12]];
+        alignB = smooth((u - 0.34)/0.08)*(1 - smooth((u - 0.58)/0.08));
+      } else {
+        // top slit -> gallery hops on O groups -> bottom slit
+        const y0 = j(9)*1.6*(SH - 4), y1 = clamp(y0 + j(10)*6, -(SH - 3), SH - 3), zg = -M.d/2;
+        const hops = [];
+        const gal = M.galO;
+        const nhMax = Math.min(P.nHops, gal.length), usedH = new Set();
+        for (let h=0;h<nhMax;h++){
+          const f = (h + 1)/(nhMax + 1), xt = lerp(xIn, xOut, f) + j(40+h)*3, yt = lerp(y0, y1, f) + j(50+h)*3;
+          let pick = -1, best = 1e9;
+          for (const gi of gal){ if (usedH.has(gi)) continue; const g = M.atoms[gi], c = Math.abs(g.x - xt) + 0.7*Math.abs(g.y - yt); if (c < best){ best = c; pick = gi; } }
+          if (pick < 0) break;
+          usedH.add(pick); const g = M.atoms[pick];
+          hops.push([g.x, g.y, g.z + (g.z > zg ? -1.9 : 1.9)*kM, pick]);
+        }
+        hops.sort((p, q) => p[0] - q[0]);
+        const g0 = 0.3, g1 = 0.68, nh = hops.length;
+        keys = [[0,...S], [0.12, lerp(S[0], xIn, 0.6), lerp(S[1], y0, 0.6), 6.5], [0.18, xIn, y0, 3.2], [0.22, xIn, y0, 0],
+                [0.27, xIn + 1.2, y0, zg]];
+        hops.forEach((h, q) => {
+          const ta = g0 + (g1 - g0)*q/nh, tb = ta + (g1 - g0)/nh*0.55;
+          keys.push([ta + 0.02, h[0], h[1], h[2]], [tb, h[0] + 0.25, h[1], h[2] + 0.1]);
+          const hl = smooth((u - ta - 0.01)/0.02)*(1 - smooth((u - tb)/0.02));
+          if (hl > 0.02) hopLinks.push([h, hl]);
+        });
+        keys.push([0.72, xOut - 1.2, y1, zg], [0.77, xOut, y1, M.planes[1]], [0.82, xOut, y1, M.planes[1] - 3.2],
+                  [0.9, xOut + j(20), y1 + j(21), zBot - 6.5], [1, xOut + j(20)*1.6, y1 + j(21)*1.6, zBot - 10]);
+        alignB = smooth((u - 0.16)/0.04)*(1 - smooth((u - 0.27)/0.04)) + smooth((u - 0.71)/0.04)*(1 - smooth((u - 0.84)/0.04));
+      }
+      const pos = gnpPath(keys, u);
+      mol("H2", pos, blendAx(tumble(sd+30, u, 2), [0,0,1], clamp(alignB,0,1)), al);
+      for (const [px, pz] of (GO ? [[xIn, 0], [xOut, M.planes[1]]] : [[0, 0]])){
+        if (Math.abs(pos[2] - pz) < 2.2 && Math.abs(pos[0] - px) < 1.5 && (GO || Math.hypot(pos[0], pos[1]) < 1.5))
+          crossing = Math.max(crossing, 1 - Math.abs(pos[2] - pz)/2.2);
+      }
+    } else {
+      const u = ((sp*t + 0.46 - k/N) % 1 + 1) % 1, al = fadeA(u);
+      const S = upPt(sd, 7, 9.5), E = dnPt(sd+20, 6, 9.5), zT = 1.16*kM + rO + 0.2;
+      const yb = GO ? j(9)*1.6*(SH - 4) : 0, xb = GO ? xIn : 0;
+      const jig = 0.12*Math.sin(TAU*u*9);
+      const keys = [[0,...S], [0.2, lerp(S[0], xb, 0.6), lerp(S[1], yb, 0.6), 7], [0.34, xb - 0.6 + j(10)*0.8, yb + j(11)*0.8, 5.2],
+                    [0.42, xb, yb, zT], [0.5, xb, yb, zT + 0.05], [0.6, xb + 2.2, yb + j(13)*0.8, 5.2],
+                    [0.8, lerp(xb, E[0], 0.55), lerp(yb, E[1], 0.5), 7], [1, ...E]];
+      const pos = gnpPath(keys, u); if (u > 0.4 && u < 0.52) pos[0] += jig;
+      const b = smooth((u - 0.3)/0.08)*(1 - smooth((u - 0.56)/0.08));
+      mol("CO2", pos, blendAx(tumble(sd+30, u, 2), [0,0,1], b), al);
+      const ring = smooth((u - 0.4)/0.03)*(1 - smooth((u - 0.52)/0.04));
+      if (ring > 0.01) blockAl.push([pos, ring]);
+    }
+  });
+  // CO2 meeting the top face: held on an O group (GO) or bouncing off the carbon lattice (graphene)
+  const holds = [];
+  for (let k=0;k<P.nSurf;k++){
+    const sd = 7000 + k*41, u = ((sp*t + rnd(sd+7)) % 1 + 1) % 1, al = fadeA(u);
+    let site;
+    if (GO && M.topO.length){ const o = M.atoms[M.topO[Math.floor(rnd(sd+8)*M.topO.length)]]; site = [o.x, o.y, o.z]; }
+    else {
+      site = [(rnd(sd+8)*2-1)*(SW-5), (rnd(sd+9)*2-1)*(SH-4), 0];
+      if (Math.hypot(site[0], site[1]) < 5) site[0] += 6*Math.sign(site[0] || 1);
+    }
+    const S = upPt(sd, 7, 9.5), E = dnPt(sd+20, 6, 9.5), zs = site[2] + (GO ? 2.7 : 2.2)*kM + 0.3;
+    const hold = GO ? P.holdGO/100 : 0.04;
+    const keys = [[0,...S], [0.22, lerp(S[0], site[0], 0.6), lerp(S[1], site[1], 0.6), 7], [0.42 - hold/2, site[0], site[1], zs],
+                  [0.42 + hold/2, site[0] + 0.3, site[1], zs + 0.1], [0.42 + hold/2 + 0.18, lerp(site[0], E[0], 0.45), lerp(site[1], E[1], 0.4), 7], [1, ...E]];
+    const pos = gnpPath(keys, u), b = smooth((u - 0.42 + hold/2 + 0.1)/0.08)*(1 - smooth((u - 0.42 - hold/2 - 0.02)/0.08));
+    mol("CO2", pos, blendAx(tumble(sd+30, u, 2), [1,0,0], b), al);
+    if (GO) holds.push([pos, site, smooth((u - 0.42 + hold/2)/0.03)*(1 - smooth((u - 0.42 - hold/2)/0.03))]);
+  }
+  /* ---- sheet atoms + bonds ---- */
+  const A = M.atoms, bw = 0.2*kA*SC;
+  for (const [i,j] of M.bonds){
+    const a = A[i], b = A[j], pa = proj(a.x,a.y,a.z), pb = proj(b.x,b.y,b.z), z = (a.z+b.z)/2;
+    const col = (a.el === "C" && b.el === "C") ? P.bondColor : "#94a3b8";
+    items.push({z, d:(pa[2]+pb[2])/2 + 0.05, f:() => {
+      ctx.strokeStyle = col; ctx.lineWidth = bw; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]); ctx.stroke(); }});
+  }
+  for (const p of A) sprite(p.x, p.y, p.z, GNP_DR[p.el]*kA, RGB[p.el], 1);
+  /* ---- paint bottom-up: items below a plane, the plane (with its pore / slit hole), ... ---- */
+  const o0 = proj(0,0,0), ex = proj(1,0,0), ey = proj(0,1,0), ez = proj(0,0,1);
+  const inPlane = (z, f) => { ctx.save(); ctx.transform(ex[0]-o0[0], ex[1]-o0[1], ey[0]-o0[0], ey[1]-o0[1], o0[0] + (ez[0]-o0[0])*z, o0[1] + (ez[1]-o0[1])*z); f(); ctx.restore(); };
+  const planes = [...M.planes].sort((a,b) => a - b);          // bottom first
+  const bucket = items.map(o => { let k = 0; while (k < planes.length && o.z >= planes[k] - 0.45) k++; return k; });
+  ctx.save();
+  for (let k=0;k<=planes.length;k++){
+    items.filter((o,i) => bucket[i] === k).sort((a,b) => b.d - a.d).forEach(o => o.f());
+    if (k === planes.length) break;
+    const zp = planes[k];
+    inPlane(zp, () => {
+      ctx.beginPath();
+      if (!GO){ ctx.rect(-SW-0.8, -SH-0.8, 2*SW+1.6, 2*SH+1.6); ctx.arc(0, 0, M.rAp + 0.4, 0, TAU, true); }
+      else {
+        const sx = zp === 0 ? M.slits[0] : M.slits[1], w = P.slitW/2;
+        ctx.rect(-SW-0.8, -SH-0.8, sx - w + SW + 0.8, 2*SH+1.6); ctx.rect(sx + w, -SH-0.8, SW + 0.8 - sx - w, 2*SH+1.6);
+      }
+      ctx.fillStyle = rgbaHex(P.planeColor, P.planeAlpha/100); ctx.fill();
+      if (P.showAperture){
+        const col = crossing > 0.05 ? rgbaHex("#16a34a", 0.6 + 0.4*crossing) : rgbaHex(P.apColor, 0.9);
+        ctx.setLineDash([0.45, 0.35]); ctx.lineWidth = 0.2; ctx.strokeStyle = col;
+        if (!GO){
+          const gr = ctx.createRadialGradient(0, 0, M.rAp, 0, 0, M.rAp + 1.4);
+          gr.addColorStop(0, rgbaHex(P.apColor, 0.35)); gr.addColorStop(1, rgbaHex(P.apColor, 0));
+          ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(0, 0, M.rAp + 1.4, 0, TAU); ctx.arc(0, 0, M.rAp, 0, TAU, true); ctx.fill();
+          ctx.beginPath(); ctx.arc(0, 0, M.rAp, 0, TAU); ctx.stroke();
+        } else {
+          const sx = zp === 0 ? M.slits[0] : M.slits[1], w = P.slitW/2 - 0.6;
+          ctx.beginPath(); ctx.moveTo(sx - w, -SH); ctx.lineTo(sx - w, SH); ctx.moveTo(sx + w, -SH); ctx.lineTo(sx + w, SH); ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      }
+    });
+  }
+  /* blocked rings, O···CO2 contacts, H2···O hop contacts */
+  if (P.showBlock){
+    for (const [pos, al] of blockAl){
+      const p = proj(...pos);
+      ctx.strokeStyle = rgbaHex("#dc2626", al); ctx.lineWidth = 2.6*kT;
+      ctx.beginPath(); ctx.arc(p[0], p[1], (1.16*kM + rO + 0.5)*SC, 0, TAU); ctx.stroke();
+    }
+    const dash = (a, b, col, al) => {
+      ctx.strokeStyle = rgbaHex(col, al); ctx.lineWidth = 2*kT; ctx.setLineDash([4*kT, 3*kT]);
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); ctx.setLineDash([]);
+    };
+    for (const [pos, site, al] of holds) if (al > 0.02) dash(proj(pos[0], pos[1], pos[2] - rC*0.8), proj(site[0], site[1], site[2] + GNP_DR.O*kA), "#0f766e", al);
+    for (const [h, al] of hopLinks){ const g = A[h[3]]; dash(proj(h[0], h[1], h[2]), proj(g.x, g.y, g.z), "#0284c7", al*0.9); }
+  }
+  /* ---- labels ---- */
+  const tc = "#0f172a", fs = 17*kT;
+  const pf = proj(-SW, SH, 10), pp = proj(-SW, -SH, zBot - 10);
+  { const fx = Math.max(padL, pf[0] - 10*kT), fy = Math.max(22*kT, pf[1] - 40*kT);
+    text(ctx, P.feedLabel, fx, fy, {size:fs*1.05, color:tc, bold:true, align:"left"});
+    if (P.showFlow){ const w = textVisible(P.feedLabel) ? ctx.measureText(P.feedLabel).width : 0;
+      arrow(ctx, fx + w + 12*kT, fy, fx + w + 70*kT, fy, "#475569", 2.6*kT, 10*kT); } }
+  text(ctx, P.permLabel, Math.max(padL, pp[0] - 10*kT), Math.min(H - 20*kT, pp[1] + 50*kT), {size:fs*1.05, color:tc, bold:true, align:"left"});
+  if (P.showDp){
+    const a = proj(-SW - 3, -SH*0.2, 7), b = proj(-SW - 3, -SH*0.2, zBot - 7);
+    arrow(ctx, a[0], a[1], b[0], b[1], "#475569", 3*kT, 12*kT);
+    text(ctx, P.dpLabel, a[0] - 16*kT, (a[1]+b[1])/2, {size:fs, color:"#475569", bold:true, italic:true});
+  }
+  if (P.showLeaders){
+    const lead = (p, lx, ly, str) => {
+      if (!textVisible(str)) return;
+      ctx.strokeStyle = "#334155"; ctx.lineWidth = 1.4*kT; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(lx, ly); ctx.stroke();
+      dot(ctx, p[0], p[1], 3*kT, "#ffffff", "#334155", 1.3*kT);
+      text(ctx, str, lx, ly + (ly < p[1] ? -11 : 11)*kT, {size:fs, color:tc, bold:true});
+    };
+    let best = null, bd = 1e9;                              // sheet: a carbon near the back-right corner of the top layer
+    for (const p of A){ if (p.el !== "C" || p.L !== 0) continue; const d = Math.hypot(p.x - SW*0.8, p.y - SH*0.55); if (d < bd){ bd = d; best = p; } }
+    const sp0 = proj(best.x, best.y, best.z);
+    if (!GO) lead(sp0, Math.min(W - padR - 50*kT, sp0[0] + 30*kT), sp0[1] - 80*kT, P.grLabel);
+    else { const q = proj(SW*0.8, SH - 1, 0); lead(q, Math.min(W - padR - 60*kT, q[0] + 20*kT), q[1] - 75*kT, P.goLabel); }
+    let yF = -1e9; for (const x of [-SW, SW]) for (const y of [-SH, SH]) yF = Math.max(yF, proj(x, y, zBot)[1]);
+    if (!GO){
+      const pr = proj(0, -M.rAp - 0.9, 0);
+      lead(pr, pr[0] - 10*kT, yF + 95*kT, P.poreLabel);
+    } else {
+      let yTop = 1e9; for (const x of [-SW, SW]) for (const y of [-SH, SH]) yTop = Math.min(yTop, proj(x, y, 0)[1]);
+      const ps = proj(M.slits[1], -SH + 0.5, M.planes[1]);
+      lead(ps, ps[0] + 20*kT, yF + 50*kT, P.slitLabel);
+      if (P.showGroups){
+        const gE = M.groups.epoxy, gH = M.groups.hydroxyl;
+        if (gE != null){ const q = A[gE], p = proj(q.x, q.y, q.z + 0.4); lead(p, p[0] - 30*kT, yTop - 70*kT, P.epoxyLabel); }
+        if (gH != null){ const q = A[gH], p = proj(q.x, q.y, q.z + 0.4); lead(p, p[0] + 10*kT, yTop - 70*kT, P.ohLabel); }
+      }
+      // gallery height bracket on the right edge
+      const gx = SW + 1.6, gy = -SH + 1, a = proj(gx, gy, 0), b = proj(gx, gy, -M.d);
+      arrow(ctx, (a[0]+b[0])/2, (a[1]+b[1])/2, a[0], a[1] + 2*kT, "#0284c7", 2.2*kT, 8*kT);
+      arrow(ctx, (a[0]+b[0])/2, (a[1]+b[1])/2, b[0], b[1] - 2*kT, "#0284c7", 2.2*kT, 8*kT);
+      const gl = String(P.galLabel || "").split(" "), gl2 = gl.length > 1 ? [gl.slice(0, Math.ceil(gl.length/2)).join(" "), gl.slice(Math.ceil(gl.length/2)).join(" ")] : gl;
+      gl2.forEach((ln, q) => text(ctx, ln, (a[0]+b[0])/2 + 9*kT, (a[1]+b[1])/2 + (q - (gl2.length-1)/2)*18*kT, {size:fs*0.9, color:"#0369a1", bold:true, align:"left"}));
+    }
+  }
+  /* ---- key panel ---- */
+  if (P.showPanel){
+    const x0 = W - padR + 22*kT, x1 = W - 14*kT, rows = GO ? 7 : 6, y0 = H/2 - (rows*42 + 50)*kT/2, y1 = y0 + (rows*42 + 50)*kT;
+    rrect(ctx, x0, y0, x1, y1, "rgba(255,255,255,0.92)", 10*kT, "#cbd5e1", 1.2*kT);
+    text(ctx, P.keyTitle, (x0+x1)/2, y0 + 22*kT, {size:fs, color:tc, bold:true});
+    let y = y0 + 58*kT; const ix = x0 + 26*kT, tx = x0 + 52*kT;
+    const ball = (x, yy, r, rgb) => { const s = sphereSprite(r, rgb); ctx.drawImage(s.cv, x - s.half, yy - s.half, s.size, s.size); };
+    const row = (icon, str, sub, col) => {
+      icon(); text(ctx, str, tx, y - (sub ? 8 : 0)*kT, {size:fs*0.9, color:col || tc, bold:true, align:"left"});
+      if (sub) text(ctx, sub, tx, y + 10*kT, {size:fs*0.75, color:"#475569", align:"left"});
+      y += 42*kT;
+    };
+    row(() => ball(ix, y, 6*kT, RGB.C), P.cKey);
+    if (GO) row(() => ball(ix, y, 7*kT, RGB.O), P.oKey);
+    row(() => ball(ix, y, 5.5*kT, RGB.H), P.hKey);
+    row(() => { ball(ix - 5*kT, y, 8*kT, h2RGB); ball(ix + 5*kT, y, 8*kT, h2RGB); }, P.h2Key, P.h2Sub, "#15803d");
+    row(() => { ball(ix - 11*kT, y, 9*kT, oRGB); ball(ix, y, 8*kT, cRGB); ball(ix + 11*kT, y, 9*kT, oRGB); }, P.co2Key, P.co2Sub, "#b91c1c");
+    row(() => { ctx.save(); ctx.setLineDash([4*kT, 3*kT]); ctx.strokeStyle = P.apColor; ctx.lineWidth = 2*kT;
+                if (GO){ ctx.beginPath(); ctx.moveTo(ix - 4*kT, y - 9*kT); ctx.lineTo(ix - 4*kT, y + 9*kT); ctx.moveTo(ix + 4*kT, y - 9*kT); ctx.lineTo(ix + 4*kT, y + 9*kT); ctx.stroke(); }
+                else { ctx.beginPath(); ctx.ellipse(ix, y, 11*kT, 6*kT, 0, 0, TAU); ctx.stroke(); }
+                ctx.restore(); }, GO ? P.slitKey : P.apKey, P.apSub);
+  }
+  if (P.title) text(ctx, P.title, (W - padR)/2, 24*kT, {size:fs*1.15, color:tc, bold:true});
+  ctx.restore();
+}
+function gnpParams(go){
+  return [
+    {key:"mode",       label:"Sheet",                 type:"select", def:go ? "go" : "graphene", options:[["graphene","Graphene nanopore (H-terminated)"],["go","GO laminate (interlayer galleries)"]]},
+    {key:"nPass",      label:go ? "H₂ through galleries / cycle" : "H₂ through pore / cycle", type:"range", min:0, max:6, step:1, def:3},
+    {key:"nHops",      label:"O-group stops in gallery", type:"range", min:0, max:5, step:1, def:3},
+    {key:"nBlock",     label:go ? "CO₂ blocked at slit / cycle" : "CO₂ blocked at pore / cycle", type:"range", min:0, max:5, step:1, def:2},
+    {key:"nSurf",      label:go ? "CO₂ held on O groups" : "CO₂ bouncing off sheet", type:"range", min:0, max:8, step:1, def:2},
+    {key:"holdGO",     label:"CO₂ hold on O groups %", type:"range", min:4, max:30, step:1, def:16},
+    {key:"nFeed",      label:"Feed molecules",        type:"range", min:0, max:20, step:1, def:8},
+    {key:"feedH2",     label:"H₂ share of feed %",    type:"range", min:0, max:100, step:5, def:50},
+    {key:"speed",      label:"Speed (cycles / loop)", type:"range", min:1, max:3, step:1, def:2},
+    {key:"poreR",      label:"Pore cut radius (Å)",   type:"range", min:1.5, max:6, step:0.1, def:2.0},
+    {key:"dSpace",     label:"Interlayer spacing (Å)", type:"range", min:5, max:12, step:0.25, def:7.5},
+    {key:"slitW",      label:"Inter-flake slit cut (Å)", type:"range", min:1.5, max:9, step:0.1, def:5.2},
+    {key:"slitX",      label:"Slit offset (% of half-width)", type:"range", min:20, max:85, step:5, def:55},
+    {key:"oxFrac",     label:"O groups (% of C)",     type:"range", min:0, max:25, step:1, def:go ? 11 : 0},
+    {key:"seed",       label:"Group seed",            type:"range", min:1, max:30, step:1, def:4},
+    {key:"sheetW",     label:"Sheet half-width (Å)",  type:"range", min:8, max:24, step:1, def:15},
+    {key:"sheetH",     label:"Sheet half-depth (Å)",  type:"range", min:5, max:18, step:1, def:go ? 8 : 11},
+    {key:"atomScale",  label:"Sheet atom size %",     type:"range", min:50, max:200, step:5, def:100},
+    {key:"molSize",    label:"Molecule size %",       type:"range", min:60, max:150, step:5, def:100},
+    {key:"yaw",        label:"View yaw °",            type:"range", min:-60, max:60, step:2, def:go ? -12 : -18},
+    {key:"pitch",      label:"View tilt °",           type:"range", min:30, max:85, step:1, def:go ? 72 : 56},
+    {key:"orbit",      label:"Orbit swing °",         type:"range", min:0, max:30, step:1, def:5},
+    {key:"zoom",       label:"Zoom %",                type:"range", min:60, max:150, step:5, def:100},
+    {key:"textSize",   label:"Text size %",           type:"range", min:60, max:160, step:5, def:100},
+    {key:"planeAlpha", label:"Sheet plane shade %",   type:"range", min:0, max:60, step:2, def:18},
+    {key:"cColor",     label:"Carbon",                type:"color", def:"#5b616b"},
+    {key:"bondColor",  label:"C–C bonds",             type:"color", def:"#9aa1ab"},
+    {key:"oColor",     label:"Oxygen (sheet)",        type:"color", def:"#e0322c"},
+    {key:"hColor",     label:"Hydrogen (sheet)",      type:"color", def:"#f1f5f9"},
+    {key:"h2Color",    label:"H₂",                    type:"color", def:"#7cc4f5"},
+    {key:"co2C",       label:"CO₂ carbon",            type:"color", def:"#3f4650"},
+    {key:"co2O",       label:"CO₂ oxygen",            type:"color", def:"#f0643a"},
+    {key:"planeColor", label:"Sheet plane",           type:"color", def:"#94a3b8"},
+    {key:"apColor",    label:"Aperture ring",         type:"color", def:"#f59e0b"},
+    {key:"showAperture",label:go ? "Slit edge lines" : "Pore aperture ring", type:"checkbox", def:true},
+    {key:"showBlock",  label:go ? "Blocked ring + O··· dashes" : "Red ring when blocked", type:"checkbox", def:true},
+    {key:"showDp",     label:"Δp arrow",              type:"checkbox", def:true},
+    {key:"showFlow",   label:"Feed flow arrow",       type:"checkbox", def:true},
+    {key:"showLeaders",label:"Leader labels",         type:"checkbox", def:true},
+    {key:"showGroups", label:"Label epoxy / –OH",     type:"checkbox", def:true},
+    {key:"showPanel",  label:"Key panel",             type:"checkbox", def:true},
+    {key:"title",      label:"Title",                 type:"text", def:""},
+    {key:"feedLabel",  label:"Feed label",            type:"text", def:"Feed: H₂ + CO₂"},
+    {key:"permLabel",  label:"Permeate label",        type:"text", def:"Permeate: H₂"},
+    {key:"dpLabel",    label:"Driving-force label",   type:"text", def:"Δp"},
+    {key:"grLabel",    label:"Graphene label",        type:"text", def:"graphene"},
+    {key:"goLabel",    label:"GO label",              type:"text", def:"graphene oxide"},
+    {key:"poreLabel",  label:"Pore label",            type:"text", def:"nanopore"},
+    {key:"slitLabel",  label:"Slit label",            type:"text", def:"slit between flakes"},
+    {key:"galLabel",   label:"Gallery label",         type:"text", def:"interlayer gallery"},
+    {key:"epoxyLabel", label:"Epoxy label",           type:"text", def:"epoxy C–O–C"},
+    {key:"ohLabel",    label:"Hydroxyl label",        type:"text", def:"hydroxyl –OH"},
+    {key:"keyTitle",   label:"Key title",             type:"text", def:"Key"},
+    {key:"cKey",       label:"Carbon key",            type:"text", def:"carbon"},
+    {key:"oKey",       label:"Oxygen key",            type:"text", def:"oxygen"},
+    {key:"hKey",       label:"Hydrogen key",          type:"text", def:"hydrogen"},
+    {key:"h2Key",      label:"H₂ key",                type:"text", def:"H₂  0.289 nm"},
+    {key:"h2Sub",      label:"H₂ note",               type:"text", def:go ? "hops along gallery → passes" : "fits → passes"},
+    {key:"co2Key",     label:"CO₂ key",               type:"text", def:"CO₂  0.330 nm"},
+    {key:"co2Sub",     label:"CO₂ note",              type:"text", def:go ? "blocked at slit, held by O" : "too large → blocked"},
+    {key:"apKey",      label:"Aperture key",          type:"text", def:"pore aperture"},
+    {key:"slitKey",    label:"Slit key",              type:"text", def:"slit / gallery entry"},
+    {key:"apSub",      label:"Aperture note",         type:"text", def:"≈ 0.3 nm"},
+  ];
+}
+
 /* ===================== crumpled GO formation (flat film on PS shrink film -> cGO) ===================== */
 // A GO film cast on a polystyrene shrink film is heated (140 °C): the PS shrinks laterally and thickens,
 // the GO film cannot shrink, so it buckles - fine wrinkles first everywhere, then coarse crumples that
@@ -6161,6 +6615,22 @@ const TEMPLATES = {
       {key:"shrinkLabel", label:"Shrink label",          type:"text", def:"PS shrinks"},
       {key:"ovenLabel",   label:"Thermometer label",     type:"text", def:"oven"},
     ],
+  },
+  grPore: {
+    name: "Graphene nanopore — H₂ / CO₂ sieving (3D atoms)",
+    desc: "A graphene sheet drawn atom by atom (ball-and-stick carbons) with one H-terminated nanopore, seen at an angle: H₂ + CO₂ feed above, permeate below. H₂ (0.289 nm) turns end-on and slips through the pore; CO₂ (0.330 nm) lands on the pore, is blocked (red ring) and leaves, and some CO₂ bounces off the lattice. The dashed aperture ring turns green while H₂ crosses. Pore size, counts, view and labels are adjustable; switch the Sheet to graphene oxide for the GO version.",
+    draw: drawGnPore,
+    canvas: {w:960, h:600},
+    anim: {duration:8, fps:20},
+    params: gnpParams(false),
+  },
+  goPore: {
+    name: "GO laminate — H₂ / CO₂ through interlayer galleries (3D atoms)",
+    desc: "Two stacked graphene oxide layers drawn atom by atom: carbons with epoxy (C–O–C) and hydroxyl (–OH) groups on both faces (sp³ carbons puckered toward their O) and C=O / –OH on the flake edges. Each layer is two flakes with a narrow slit between them; the slits of the two layers are offset, so a molecule has to travel along the interlayer gallery. H₂ drops through the top slit, hops from one gallery O group to the next (dashed contacts) and leaves through the bottom slit. CO₂ is blocked at the slit (red ring) or held on the O groups of the top face. Interlayer spacing, slit width / offset, oxygen coverage, counts, view and labels are adjustable.",
+    draw: drawGnPore,
+    canvas: {w:960, h:600},
+    anim: {duration:8, fps:20},
+    params: gnpParams(true),
   },
   mech: {
     name: "Gas transport mechanism (pick one of six)",
