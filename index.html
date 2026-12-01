@@ -5429,6 +5429,270 @@ function drawGoVapour(ctx,t,P,W,H){
   ctx.restore();
 }
 
+/* ===================== crumpled GO formation (flat film on PS shrink film -> cGO) ===================== */
+// A GO film cast on a polystyrene shrink film is heated (140 °C): the PS shrinks laterally and thickens,
+// the GO film cannot shrink, so it buckles - fine wrinkles first everywhere, then coarse crumples that
+// start at the edges and sweep inward (as in the digital-microscope video). Drawn as a flat-shaded
+// triangle mesh (painter's sort) over a translucent PS slab; the loop cools down and fades back to flat.
+const CGF = {key:null, off:null};
+function cgfHash(i,j,s){ return rnd(i*12.9898 + j*78.233 + s*37.719); }
+function cgfNoise(x,y,s){                                    // 2D gradient noise, about -1..1
+  const i = Math.floor(x), j = Math.floor(y), fx = x-i, fy = y-j;
+  const g = (a,b,dx,dy) => { const th = TAU*cgfHash(a,b,s); return Math.cos(th)*dx + Math.sin(th)*dy; };
+  const u = fx*fx*fx*(fx*(fx*6-15)+10), v = fy*fy*fy*(fy*(fy*6-15)+10);
+  return 1.6*lerp(lerp(g(i,j,fx,fy), g(i+1,j,fx-1,fy), u), lerp(g(i,j+1,fx,fy-1), g(i+1,j+1,fx-1,fy-1), u), v);
+}
+function cgfWorley(x,y,s){                                   // F2 - F1: 0 on cell borders, peaks in cells
+  const i = Math.floor(x), j = Math.floor(y); let f1 = 9, f2 = 9;
+  for (let a=-1;a<=1;a++) for (let b=-1;b<=1;b++){
+    const ci = i+a, cj = j+b, px = ci + 0.12 + 0.76*cgfHash(ci,cj,s), py = cj + 0.12 + 0.76*cgfHash(ci,cj,s+0.37);
+    const d = Math.hypot(x-px, y-py); if (d < f1){ f2 = f1; f1 = d; } else if (d < f2) f2 = d;
+  }
+  return f2 - f1;
+}
+function cgfCrumple(x,y,s){                                  // faceted folds: sharp creases + ridges, warped
+  const wx = x + 0.3*cgfNoise(x*0.6+5.2, y*0.6+1.3, s+1), wy = y + 0.3*cgfNoise(x*0.6-3.1, y*0.6+9.1, s+2);
+  return cgfWorley(wx, wy, s+3) - 0.5*cgfWorley(wx*1.9+11.1, wy*1.9-4.3, s+5) + 0.1*cgfNoise(x*2.4, y*2.4, s+9);
+}
+function cgfMesh(P){
+  const ar = P.aspect/100, NX = Math.round(P.res), NY = Math.max(8, Math.round(NX*ar));
+  const key = [NX, NY, ar, P.seed, P.crumpleScale, P.edgeFirst].join("|");
+  if (CGF.key === key) return CGF.mesh;
+  const n = (NX+1)*(NY+1), mx = new Float32Array(n), my = new Float32Array(n), hc = new Float32Array(n),
+        hf = new Float32Array(n), dl = new Float32Array(n);
+  const kC = 5.0*100/P.crumpleScale, kF = 2.2*kC, sd = P.seed*31;
+  let mc = 1e-9, mf = 1e-9;
+  for (let j=0;j<=NY;j++) for (let i=0;i<=NX;i++){
+    const k = j*(NX+1) + i, x = -1 + 2*i/NX, y = ar*(-1 + 2*j/NY);
+    mx[k] = x; my[k] = y;
+    hc[k] = cgfCrumple(x*kC, y*kC, sd);
+    const fx = x*kF + 0.6*cgfNoise(x*4, y*4, sd+60), fy = y*kF + 0.6*cgfNoise(x*4+7, y*4, sd+61);
+    hf[k] = (0.5 - Math.abs(cgfNoise(fx, fy, sd+70))) + 0.4*(0.5 - Math.abs(cgfNoise(fx*2.1, fy*2.1, sd+71)));
+    mc = Math.max(mc, Math.abs(hc[k])); mf = Math.max(mf, Math.abs(hf[k]));
+    const e = Math.min(1 - Math.abs(x), ar - Math.abs(y))/ar;        // 0 at the edge, 1 in the middle
+    const jit = 0.5 + 0.5*cgfNoise(x*2.3 + 40, y*2.3, sd+50);
+    dl[k] = P.edgeFirst*clamp(0.8*Math.min(1, e*1.15) + 0.2*jit, 0, 1);
+  }
+  for (let k=0;k<n;k++){ hc[k] /= mc; hf[k] /= mf; }
+  const ntri = NX*NY*2, tri = new Uint32Array(ntri*3);
+  let q = 0;
+  for (let j=0;j<NY;j++) for (let i=0;i<NX;i++){
+    const a = j*(NX+1)+i, b = a+1, c = a+NX+1, d = c+1;
+    if ((i+j)&1){ tri.set([a,b,d, a,d,c], q); } else { tri.set([a,b,c, b,d,c], q); }
+    q += 6;
+  }
+  CGF.key = key;
+  CGF.mesh = {NX, NY, ar, n, mx, my, hc, hf, dl, ntri, tri, X:new Float32Array(n), Y:new Float32Array(n),
+              Z:new Float32Array(n), sx:new Float32Array(n), sy:new Float32Array(n), dz:new Float32Array(n),
+              dep:new Float32Array(ntri), ord:new Uint32Array(ntri)};
+  return CGF.mesh;
+}
+// draws the slab + film for one state; returns the projector and a few anchor points for labels
+function cgfScene(ctx, P, M, st, cam){
+  const {s, gc, heat} = st, {proj, V, kT} = cam;
+  const ar = M.ar, mg = 0.07, ef = P.edgeFirst, w = 0.22;
+  const aC = 0.062*P.amp/100, aF = 0.012*P.fineAmp/100;
+  const th = 0.05*P.psThick/100/(s*s);                     // PS thickens as it shrinks (volume kept)
+  const sx0 = (1+mg)*s, sy0 = (ar+mg)*s;
+  /* heat: glow under the slab + rising wavy lines either side */
+  if (P.showHeat && heat > 0.01){
+    const c = proj(0, 0, -th - 0.05), R = Math.abs(proj(sx0*1.4, 0, 0)[0] - proj(-sx0*1.4, 0, 0)[0])/2 + 30*kT;
+    const hc = hex2rgb(P.heatColor);
+    ctx.save(); ctx.translate(c[0], c[1]); ctx.scale(1, 0.42);
+    const gr = ctx.createRadialGradient(0, 0, 0, 0, 0, R);
+    gr.addColorStop(0, `rgba(${hc},${0.55*heat})`); gr.addColorStop(1, `rgba(${hc},0)`);
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(0, 0, R, 0, TAU); ctx.fill(); ctx.restore();
+    const xs = [-1.32, -1.5, -1.68, 1.32, 1.5, 1.68];
+    ctx.lineCap = "round"; ctx.lineWidth = 2.6*kT;
+    xs.forEach((xw, i) => {
+      const yw = (i%3 - 1)*0.35*ar, base = proj(xw*s, yw, -th), top = Math.max(base[1] - 150*kT, cam.padT + 40*kT);
+      for (let r=0;r<2;r++){
+        const ph = ((cam.t*3 + rnd(i*7+r)*0.9 + r*0.5) % 1), y0 = lerp(base[1], top, ph), len = Math.min(55*kT, Math.max(0, base[1] - top)*0.45);
+        const al = heat*Math.sin(Math.PI*ph)*0.8;
+        ctx.strokeStyle = `rgba(${hc},${al})`; ctx.beginPath();
+        for (let q=0;q<=16;q++){
+          const yy = y0 - len*q/16, xx = base[0] + 6*kT*Math.sin(q/16*TAU*1.2 + ph*TAU*2 + i);
+          q ? ctx.lineTo(xx, yy) : ctx.moveTo(xx, yy);
+        }
+        ctx.stroke();
+      }
+    });
+  }
+  /* PS slab */
+  const C = (x,y,z) => proj(x,y,z);
+  const top = [C(-sx0,-sy0,0), C(sx0,-sy0,0), C(sx0,sy0,0), C(-sx0,sy0,0)];
+  const bot = [C(-sx0,-sy0,-th), C(sx0,-sy0,-th), C(sx0,sy0,-th), C(-sx0,sy0,-th)];
+  const poly = (pts, fill, stroke) => {
+    ctx.beginPath(); pts.forEach((p,i) => i ? ctx.lineTo(p[0],p[1]) : ctx.moveTo(p[0],p[1])); ctx.closePath();
+    ctx.fillStyle = fill; ctx.fill(); if (stroke){ ctx.strokeStyle = stroke; ctx.lineWidth = 1.2*kT; ctx.stroke(); }
+  };
+  const ps = hex2rgb(P.psColor), psE = `rgba(${ps.map(v=>v*0.55|0)},0.9)`;
+  const sides = [[[0,1],[0,-1]], [[1,2],[1,0]], [[2,3],[0,1]], [[3,0],[-1,0]]];   // edge, outward normal
+  const front = [];
+  sides.forEach(([[i0,i1],[nx,ny]]) => { if (nx*V[0] + ny*V[1] > 0) front.push([i0,i1,nx,ny]); });
+  const shrinkArrows = (wantFront) => {
+    if (!P.showArrows) return;
+    const al = st.arrowAl; if (al < 0.01) return;
+    ctx.save(); ctx.globalAlpha = al;
+    for (const [nx,ny] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const isFront = nx*V[0] + ny*V[1] > 0;
+      if (isFront !== wantFront) continue;
+      const ex = nx ? nx*sx0 : 0, ey = ny ? ny*sy0 : 0, z = -th/2;
+      const A = proj(ex + nx*0.34, ey + ny*0.34, z), B = proj(ex + nx*0.06, ey + ny*0.06, z);
+      if (wantFront) arrow(ctx, A[0], A[1], B[0], B[1], P.arrowColor, 3.6*kT, 13*kT);
+      else arrow(ctx, A[0], A[1], B[0], B[1], P.arrowColor, 3.6*kT, 13*kT);
+    }
+    ctx.restore();
+  };
+  shrinkArrows(false);
+  front.forEach(([i0,i1,nx,ny]) => {
+    const lit = nx*-0.5 + ny*-0.45 > 0 ? 0.62 : 0.78;
+    poly([top[i0], top[i1], bot[i1], bot[i0]], `rgba(${ps.map(v=>v*lit|0)},0.92)`, psE);
+  });
+  poly(top, `rgba(${ps},0.95)`, psE);
+  /* GO film mesh */
+  const {n, mx, my, hc, hf, dl, X, Y, Z, sx, sy, dz, ntri, tri, dep, ord} = M;
+  const A0 = ef + w, fine0 = smooth(gc/0.22);
+  for (let k=0;k<n;k++){
+    const cC = smooth((gc*A0 - dl[k])/w), cF = fine0*(1 - 0.65*cC);
+    X[k] = mx[k]*s; Y[k] = my[k]*s; Z[k] = 0.004 + aC*cC*hc[k] + aF*cF*hf[k];
+    const p = proj(X[k], Y[k], Z[k]); sx[k] = p[0]; sy[k] = p[1]; dz[k] = p[2];
+  }
+  for (let q=0;q<ntri;q++){ dep[q] = dz[tri[3*q]] + dz[tri[3*q+1]] + dz[tri[3*q+2]]; ord[q] = q; }
+  ord.sort((p,q) => dep[q] - dep[p]);
+  const b0 = hex2rgb(P.fgoColor), b1 = hex2rgb(P.cgoColor), red = smooth(gc);
+  const base = [0,1,2].map(i => lerp(b0[i], b1[i], red));
+  let Lx = -0.5, Ly = -0.45, Lz = 0.75; { const l = Math.hypot(Lx,Ly,Lz); Lx/=l; Ly/=l; Lz/=l; }
+  let Hx = Lx+V[0], Hy = Ly+V[1], Hz = Lz+V[2]; { const l = Math.hypot(Hx,Hy,Hz); Hx/=l; Hy/=l; Hz/=l; }
+  const shine = P.shine/100, sp0 = 255*0.9*shine;
+  ctx.lineWidth = 0.7; ctx.lineJoin = "round";
+  for (let o=0;o<ntri;o++){
+    const q = ord[o], a = tri[3*q], b = tri[3*q+1], c = tri[3*q+2];
+    const ux = X[b]-X[a], uy = Y[b]-Y[a], uz = Z[b]-Z[a], vx = X[c]-X[a], vy = Y[c]-Y[a], vz = Z[c]-Z[a];
+    let nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+    const l = Math.hypot(nx,ny,nz) || 1; nx/=l; ny/=l; nz/=l; if (nz < 0){ nx=-nx; ny=-ny; nz=-nz; }
+    const dif = Math.max(0, nx*Lx + ny*Ly + nz*Lz), spc = Math.pow(Math.max(0, nx*Hx + ny*Hy + nz*Hz), 30)*sp0;
+    const zr = (Z[a]+Z[b]+Z[c])/3 - 0.004, ao = 0.72 + 0.28*clamp(0.5 + zr/(1.6*aC), 0, 1);
+    const k = (0.32 + 0.78*dif)*ao;
+    const col = `rgb(${Math.min(255, base[0]*k + spc)|0},${Math.min(255, base[1]*k + spc)|0},${Math.min(255, base[2]*k + spc)|0})`;
+    ctx.beginPath(); ctx.moveTo(sx[a], sy[a]); ctx.lineTo(sx[b], sy[b]); ctx.lineTo(sx[c], sy[c]); ctx.closePath();
+    ctx.fillStyle = col; ctx.fill(); ctx.strokeStyle = col; ctx.stroke();
+  }
+  shrinkArrows(true);
+  // anchors for leaders: a film point (back-left quarter) and the middle of the most visible front side
+  const kGo = Math.round(M.NY*0.68)*(M.NX+1) + Math.round(M.NX*0.3);
+  let fs = front[0]; for (const f of front) if (Math.abs(f[2]*V[0] + f[3]*V[1]) > Math.abs(fs[2]*V[0] + fs[3]*V[1])) fs = f;
+  const pa = top[fs[0]], pb = top[fs[1]], qa = bot[fs[0]], qb = bot[fs[1]], u = 0.28;
+  return {go:[sx[kGo], sy[kGo]], ps:[lerp(lerp(pa[0],pb[0],u), lerp(qa[0],qb[0],u), 0.5), lerp(lerp(pa[1],pb[1],u), lerp(qa[1],qb[1],u), 0.5)], th};
+}
+function drawCrumpleForm(ctx,t,P,W,H){
+  const kT = Math.min(W/960, H/600)*(P.textSize ?? 100)/100;
+  const M = cgfMesh(P), ar = M.ar;
+  /* timeline: flat hold -> heat + shrink/crumple -> hold while cooling -> fade back to flat */
+  const t0 = P.flatHold/100, t1 = Math.max(t0 + 0.05, P.crumpleEnd/100), t2 = Math.max(t1 + 0.02, 1 - P.fadeBack/100);
+  const pr = clamp((t - t0)/(t1 - t0), 0, 1);
+  const gc = smooth((pr - 0.12)/0.88), sMin = P.shrink/100, s = 1 - (1 - sMin)*gc;
+  const heat = t < t1 ? smooth(pr/0.3) : 1 - smooth((t - t1)/(t2 - t1));
+  const fa = t >= t2 ? smooth((t - t2)/(1 - t2)) : 0;
+  const arrowAl = smooth(pr/0.12)*(1 - smooth((pr - 0.8)/0.2));
+  /* camera + fit (scale fixed over the orbit so the view does not breathe) */
+  const pit = P.pitch*Math.PI/180, cS = Math.cos(pit), sS = Math.sin(pit);
+  const yawOf = d => d*Math.PI/180;
+  const yaw = yawOf(P.yaw + P.orbit*Math.sin(TAU*t)), cP = Math.cos(yaw), sP = Math.sin(yaw);
+  const p0 = (x,y,z,c,sn) => { const xp = x*c - y*sn, yp = x*sn + y*c; return [xp, -(yp*cS + z*sS), yp*sS - z*cS]; };
+  let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+  for (const d of [P.yaw - P.orbit, P.yaw, P.yaw + P.orbit]){
+    const c = Math.cos(yawOf(d)), sn = Math.sin(yawOf(d));
+    for (const x of [-1.15, 1.15]) for (const y of [-(ar+0.1), ar+0.1]) for (const z of [-0.1, 0.12]){
+      const [a,b] = p0(x,y,z,c,sn); bx0 = Math.min(bx0,a); bx1 = Math.max(bx1,a); by0 = Math.min(by0,b); by1 = Math.max(by1,b);
+    }
+  }
+  const padL = 30*kT, padR = (P.showThermo ? 150 : 30)*kT, padT = (P.showCaptions ? 78 : 30)*kT, padB = 60*kT;
+  const SC = Math.min((W - padL - padR)/(bx1 - bx0), (H - padT - padB)/(by1 - by0))*P.zoom/100;
+  const OX = padL + (W - padL - padR)/2 - (bx0+bx1)/2*SC, OY = padT + (H - padT - padB)/2 - (by0+by1)/2*SC;
+  const mkCam = (c, sn) => ({kT, t, padT, proj:(x,y,z) => { const p = p0(x,y,z,c,sn); return [p[0]*SC + OX, p[1]*SC + OY, p[2]]; },
+                          V:[-sn*sS, -c*sS, cS]});
+  const cam = mkCam(cP, sP);
+  ctx.save();
+  let an;
+  if (fa > 0){                       // cross-fade back to the flat film (the loop start); exact at fa = 1
+    CGF.off = CGF.off || [];
+    const off = i => {
+      let c = CGF.off[i];
+      if (!c || c.width !== W || c.height !== H){ c = CGF.off[i] = document.createElement("canvas"); c.width = W; c.height = H; }
+      const o = c.getContext("2d"); o.setTransform(1,0,0,1,0,0); o.clearRect(0, 0, W, H); return o;
+    };
+    const o1 = off(0), o2 = off(1);
+    an = cgfScene(o1, P, M, {s, gc, heat, arrowAl}, cam);
+    let aF;
+    ELEM.mute++; try { aF = cgfScene(o2, P, M, {s:1, gc:0, heat:0, arrowAl:0}, cam); } finally { ELEM.mute--; }
+    ctx.globalAlpha = 1 - fa; ctx.drawImage(o1.canvas, 0, 0);
+    ctx.globalAlpha = fa; ctx.drawImage(o2.canvas, 0, 0); ctx.globalAlpha = 1;
+    const L2 = (p, q) => [lerp(p[0], q[0], fa), lerp(p[1], q[1], fa)];
+    an = {go:L2(an.go, aF.go), ps:L2(an.ps, aF.ps), th:an.th};
+  } else an = cgfScene(ctx, P, M, {s, gc, heat, arrowAl}, cam);
+  /* leaders */
+  const tc = "#0f172a", fsz = 17*kT;
+  if (P.showLeaders){
+    const lead = (p, lx, ly, str, al) => {
+      if (!textVisible(str) || al < 0.01) return;
+      ctx.save(); ctx.globalAlpha = al;
+      ctx.strokeStyle = "#334155"; ctx.lineWidth = 1.4*kT; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(lx, ly); ctx.stroke();
+      dot(ctx, p[0], p[1], 3.2*kT, "#ffffff", "#334155", 1.4*kT);
+      text(ctx, str, lx, ly + (ly < p[1] ? -12 : 12)*kT, {size:fsz, color:tc, bold:true});
+      ctx.restore();
+    };
+    const goStr = P.goLabel, cgoStr = P.cgoLabel, fo = smooth(fa*2), fi = smooth(fa*2 - 1);
+    const goAl = Math.max(1 - smooth((gc - 0.42)/0.14), fi), cgoAl = smooth((gc - 0.6)/0.14)*(1 - fo);
+    const gx = an.go[0] - 70*kT, gy = Math.max(padT + 8*kT, an.go[1] - 95*kT);
+    lead(an.go, gx, gy, goStr, goAl);
+    lead(an.go, gx, gy, cgoStr, cgoAl);
+    lead(an.ps, an.ps[0] - 60*kT, Math.min(H - 22*kT, an.ps[1] + 55*kT), P.psLabel, 1);
+    if (P.showArrows && P.shrinkLabel && arrowAl > 0.01 && textVisible(P.shrinkLabel)){
+      ctx.save(); ctx.globalAlpha = arrowAl;
+      const sx0 = (1.07)*s, A = cam.proj(sx0 + 0.36, 0, -an.th/2);
+      text(ctx, P.shrinkLabel, Math.min(A[0] + 10*kT, W - padR + 8*kT), A[1] + 24*kT, {size:fsz*0.9, color:P.arrowColor, bold:true, align:"right"});
+      ctx.restore();
+    }
+  }
+  /* thermometer */
+  if (P.showThermo){
+    const x = W - 82*kT, yT = padT + 10*kT, yB = Math.min(H - 70*kT, yT + 300*kT), rB = 17*kT, wT = 13*kT;
+    const T = 25 + (P.tSet - 25)*heat, fr = heat;
+    rrect(ctx, x - wT/2, yT, x + wT/2, yB, "#f8fafc", wT/2, "#475569", 2*kT);
+    dot(ctx, x, yB + rB*0.6, rB, "#f8fafc", "#475569", 2*kT);
+    const hcol = mixColor("#3b82f6", "#dc2626", fr);
+    const yF = lerp(yB - 4*kT, yT + 10*kT, fr);
+    rrect(ctx, x - wT/2 + 3.5*kT, yF, x + wT/2 - 3.5*kT, yB + 6*kT, hcol, 3*kT);
+    dot(ctx, x, yB + rB*0.6, rB - 4*kT, hcol);
+    ctx.strokeStyle = "#475569"; ctx.lineWidth = 1.5*kT;
+    for (const [v, lab] of [[0, "25 °C"], [1, P.tSet + " °C"]]){
+      const yy = lerp(yB - 4*kT, yT + 10*kT, v);
+      ctx.beginPath(); ctx.moveTo(x + wT/2, yy); ctx.lineTo(x + wT/2 + 7*kT, yy); ctx.stroke();
+      text(ctx, lab, x + wT/2 + 11*kT, yy, {size:13*kT, color:"#475569", align:"left"});
+    }
+    text(ctx, P.ovenLabel, x, yT - 16*kT, {size:15*kT, color:tc, bold:true});
+    if (textVisible(P.ovenLabel)){
+      ctx.fillStyle = hcol; ctx.font = `700 ${20*kT}px "Segoe UI", Arial, sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(Math.round(T) + " °C", x, yB + rB*0.6 + rB + 18*kT);
+    }
+  }
+  /* stage captions */
+  if (P.showCaptions){
+    const fo = smooth(fa*2), fi = smooth(fa*2 - 1);                // one caption at a time
+    const w1 = Math.max(1 - smooth((t - t0)/0.03), fi), w2 = smooth((t - t0 - 0.03)/0.03)*(1 - smooth((t - t1 + 0.045)/0.025));
+    const w3 = smooth((t - t1 + 0.02)/0.025)*(1 - fo);
+    [[P.cap1, w1], [P.cap2, w2], [P.cap3, w3]].forEach(([str, al]) => {
+      if (al < 0.01) return;
+      ctx.save(); ctx.globalAlpha = al;
+      text(ctx, str, 24*kT, 30*kT, {size:21*kT, color:tc, bold:true, align:"left"});
+      ctx.restore();
+    });
+  }
+  if (P.title) text(ctx, P.title, W/2, H - 18*kT, {size:18*kT, color:tc, bold:true});
+  ctx.restore();
+}
+
 /* ===================== gas transport mechanisms (six panels, one per mode) ===================== */
 function drawMech(ctx,t,P,W,H){
   const s = W/600, ts = s*P.textSize/100;
@@ -5849,6 +6113,53 @@ const TEMPLATES = {
       {key:"goLabel",   label:"GO legend",            type:"text", def:"GO flake"},
       {key:"csLabel",   label:"Chitosan legend",      type:"text", def:"chitosan (–OH, –NH₂)"},
       {key:"noteLabel", label:"Key note",             type:"text", def:"size sieving + H₂O affinity"},
+    ],
+  },
+  crumpleForm: {
+    name: "Crumpled GO formation — flat film to cGO (3D, PS shrink film)",
+    desc: "A flat GO film cast on a polystyrene shrink film is heated in the oven (140 °C): the PS shrinks laterally and thickens, the GO film cannot shrink with it and buckles. Fine wrinkles appear all over first, then coarse crumples start at the edges and sweep inward (as in the digital-microscope video) until the whole film is crumpled; the film darkens as GO is thermally reduced. The sample then cools and the loop fades back to the flat film. 3D flat-shaded mesh with glints on tilted facets; thermometer, inward shrink arrows and stage captions can be switched off.",
+    draw: drawCrumpleForm,
+    canvas: {w:960, h:600},
+    anim: {duration:8, fps:20},
+    params: [
+      {key:"shrink",      label:"Final PS size % (linear)", type:"range", min:40, max:95, step:5, def:60},
+      {key:"amp",         label:"Crumple height %",      type:"range", min:20, max:250, step:10, def:100},
+      {key:"crumpleScale",label:"Crumple size %",        type:"range", min:40, max:250, step:10, def:100},
+      {key:"fineAmp",     label:"Fine wrinkles %",       type:"range", min:0, max:250, step:10, def:100},
+      {key:"edgeFirst",   label:"Edge-first front",      type:"range", min:0, max:1, step:0.1, def:1},
+      {key:"seed",        label:"Pattern seed",          type:"range", min:1, max:30, step:1, def:3},
+      {key:"res",         label:"Mesh resolution",       type:"range", min:60, max:200, step:10, def:150},
+      {key:"aspect",      label:"Sheet aspect %",        type:"range", min:40, max:100, step:5, def:70},
+      {key:"psThick",     label:"PS thickness %",        type:"range", min:30, max:250, step:10, def:100},
+      {key:"flatHold",    label:"Flat hold % of loop",   type:"range", min:0, max:30, step:1, def:10},
+      {key:"crumpleEnd",  label:"Crumpling done at %",   type:"range", min:30, max:90, step:1, def:70},
+      {key:"fadeBack",    label:"Fade-back % of loop",   type:"range", min:3, max:20, step:1, def:8},
+      {key:"yaw",         label:"View yaw °",            type:"range", min:-60, max:60, step:2, def:-26},
+      {key:"pitch",       label:"View tilt °",           type:"range", min:25, max:80, step:1, def:58},
+      {key:"orbit",       label:"Orbit swing °",         type:"range", min:0, max:30, step:1, def:6},
+      {key:"zoom",        label:"Zoom %",                type:"range", min:60, max:150, step:5, def:100},
+      {key:"shine",       label:"Facet shine %",         type:"range", min:0, max:200, step:10, def:100},
+      {key:"textSize",    label:"Text size %",           type:"range", min:60, max:160, step:5, def:100},
+      {key:"tSet",        label:"Oven set point (°C)",   type:"range", min:100, max:200, step:5, def:140},
+      {key:"fgoColor",    label:"Flat GO film",          type:"color", def:"#6b5543"},
+      {key:"cgoColor",    label:"Crumpled (reduced) GO", type:"color", def:"#4a4a52"},
+      {key:"psColor",     label:"PS shrink film",        type:"color", def:"#b9d7ea"},
+      {key:"heatColor",   label:"Heat",                  type:"color", def:"#f97316"},
+      {key:"arrowColor",  label:"Shrink arrows",         type:"color", def:"#2563eb"},
+      {key:"showHeat",    label:"Heat glow + waves",     type:"checkbox", def:true},
+      {key:"showArrows",  label:"Shrink arrows",         type:"checkbox", def:true},
+      {key:"showThermo",  label:"Thermometer",           type:"checkbox", def:true},
+      {key:"showCaptions",label:"Stage captions",        type:"checkbox", def:true},
+      {key:"showLeaders", label:"Leader labels",         type:"checkbox", def:true},
+      {key:"title",       label:"Title",                 type:"text", def:""},
+      {key:"cap1",        label:"Caption 1 (flat)",      type:"text", def:"① Flat GO film cast on PS shrink film"},
+      {key:"cap2",        label:"Caption 2 (heating)",   type:"text", def:"② Heat: PS shrinks, the GO film buckles"},
+      {key:"cap3",        label:"Caption 3 (done)",      type:"text", def:"③ Crumpled GO membrane (cGO)"},
+      {key:"goLabel",     label:"Flat film label",       type:"text", def:"flat GO film"},
+      {key:"cgoLabel",    label:"Crumpled film label",   type:"text", def:"crumpled GO"},
+      {key:"psLabel",     label:"Substrate label",       type:"text", def:"PS shrink film"},
+      {key:"shrinkLabel", label:"Shrink label",          type:"text", def:"PS shrinks"},
+      {key:"ovenLabel",   label:"Thermometer label",     type:"text", def:"oven"},
     ],
   },
   mech: {
